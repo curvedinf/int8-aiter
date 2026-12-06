@@ -100,6 +100,8 @@ def _kernel(width: int):
             lds.keys[slot] = fx.Int32(-1)
             lds.lo[slot] = fx.Int32(0)
             lds.hi[slot] = fx.Int32(0)
+            if i == 0:
+                lds.chunk[tid] = fx.Int32(0)
         fx.gpu.barrier()
 
         # Debug: group 0 writes its LDS base offsets into pages[0, 0..2].
@@ -154,8 +156,11 @@ def _kernel(width: int):
                     wdone = fx.Int32(probe.inner_iter_args[0])
                     wslot = ((page * fx.Int32(-1640531535)) + rnd) & 2047
                     value = page + wdone * (fx.Int32(-1) - page)
-                    old = _cas_i32(keys_base + wslot * 4, value, fx.Int32(-1))
-                    hit = ((old == -1) | (old == page)) & (wdone == 0)
+                    _cas_i32(keys_base + wslot * 4, value, fx.Int32(-1))
+                    # Decide on the slot's content, not the compare-store's
+                    # return: a stored or already-present page reads back.
+                    cur = fx.Int32(lds.keys[wslot])
+                    hit = (cur == page) & (wdone == 0)
                     mark = scf.IfOp(hit.ir_value())
                     with ir.InsertionPoint(mark.then_block):
                         low = scf.IfOp((query < 8).ir_value(), has_else=True)
@@ -214,12 +219,14 @@ def _kernel(width: int):
         with ir.InsertionPoint(total.body):
             t = fx.Int32(total.induction_variable)
             trunning = fx.Int32(total.inner_iter_args[0])
-            only = scf.IfOp((tid == 0).ir_value())
-            with ir.InsertionPoint(only.then_block):
+            pre = scf.IfOp((tid == 0).ir_value(), results_=[T.i32], has_else=True)
+            with ir.InsertionPoint(pre.then_block):
                 cnt = fx.Int32(lds.chunk[t])
                 lds.chunk[t] = trunning
-                scf.YieldOp([])
-            scf.YieldOp([(trunning + fx.Int32(lds.chunk[t])).ir_value()])
+                scf.YieldOp([cnt.ir_value()])
+            with ir.InsertionPoint(pre.else_block):
+                scf.YieldOp([fx.Int32(0).ir_value()])
+            scf.YieldOp([(trunning + fx.Int32(pre.results[0])).ir_value()])
         fx.gpu.barrier()
         out_p = pages + group * 2048
         out_m = masks + group * 4096
