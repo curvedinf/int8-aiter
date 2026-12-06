@@ -163,13 +163,13 @@ def _kernel(width: int):
                     hit = (cur == page) & (wdone == 0)
                     mark = scf.IfOp(hit.ir_value())
                     with ir.InsertionPoint(mark.then_block):
-                        low = scf.IfOp((query < 8).ir_value(), has_else=True)
-                        with ir.InsertionPoint(low.then_block):
-                            _or_i32(lo_base + wslot * 4, fx.Int32(1) << bit)
-                            scf.YieldOp([])
-                        with ir.InsertionPoint(low.else_block):
-                            _or_i32(hi_base + wslot * 4, fx.Int32(1) << (bit - 32))
-                            scf.YieldOp([])
+                        # One OR site: queries 0-7 land in the low word at
+                        # bit, queries 8-15 in the high word at bit - 32.
+                        hi_sel = fx.Int32(arith.extui(T.i32, (query >= 8).ir_value()))
+                        _or_i32(
+                            lo_base + hi_sel * (hi_base - lo_base) + wslot * 4,
+                            fx.Int32(1) << (bit - 32 * hi_sel),
+                        )
                         scf.YieldOp([])
                     scf.YieldOp(
                         [
