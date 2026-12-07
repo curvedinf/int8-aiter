@@ -17,6 +17,8 @@ def qsa_union_plan(
     masks: Tensor,
     counts: Tensor,
     token_to_req: Tensor,
+    block_table: Tensor,
+    page_tokens: int,
 ) -> None: ...
 
 
@@ -27,7 +29,6 @@ def qsa_union_attn(
     pages: Tensor,
     masks: Tensor,
     counts: Tensor,
-    block_table: Tensor,
     out: Tensor,
     scale_log2: float,
 ) -> None: ...

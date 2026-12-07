@@ -5,13 +5,14 @@
 //
 // The planner (qsa_union_plan_kernel) takes, for each group of sixteen
 // consecutive query rows, the union of their selected four-token blocks into a
-// 4096-slot LDS hash table with a bit per (query, token-in-block), then
-// compacts it to (block keys, two mask words, count). The attention kernel
-// (qsa_union_attn_impl) runs one block per group: sixty-four Q rows (sixteen
-// tokens x four heads, head_dim 256, fp16) are held in registers in MFMA
-// A-operand layout, each sixteen-key tile (four blocks) is dequantized once
-// from int8 G128 into LDS as fp16, and every wavefront computes masked scores,
-// an online softmax and P.V with full 16x16x16 MFMA tiles.
+// 4096-slot LDS hash table with a bit per (query, token-in-block), resolves each
+// block to its cache slot and compacts the result to (slots, two mask words,
+// count). The attention kernel (qsa_union_attn_impl) runs one block per group:
+// sixty-four Q rows (sixteen tokens x four heads, head_dim 256, fp16) are held
+// in registers in MFMA A-operand layout, each sixteen-key tile (four blocks) is
+// dequantized once from int8 G128 into LDS as fp16, and every wavefront computes
+// masked scores, an online softmax (32 keys per update) and P.V with full
+// 16x16x16 MFMA tiles.
 //
 // Numerics match the Triton per-query kernel per element (fp16 products, fp32
 // accumulation, round-to-nearest dequant); only the softmax tile order and the
@@ -26,6 +27,14 @@
 #include <cstdint>
 
 namespace {
+
+using h2 = _Float16 __attribute__((ext_vector_type(2)));
+using h4 = _Float16 __attribute__((ext_vector_type(4)));
+using v4f = float __attribute__((ext_vector_type(4)));
+struct __align__(16) h8 {
+    h4 a, b;
+};
+
 
 constexpr int kThreads = 256;
 constexpr int kCap = 4096;
@@ -48,7 +57,12 @@ __device__ __forceinline__ int32_t lds_or(int32_t addr, int32_t value) {
 extern "C" __global__ void __launch_bounds__(256, 1) qsa_union_plan_kernel(
     const int32_t* __restrict__ indices, int32_t* __restrict__ pages,
     int32_t* __restrict__ masks, int32_t* __restrict__ counts,
-    const int32_t* __restrict__ token_to_req, int rows, int width) {
+    const int32_t* __restrict__ token_to_req,
+    const int32_t* __restrict__ block_table,
+    int table_width,
+    int page_tokens,
+    int rows,
+    int width) {
     __shared__ int32_t smem[3 * kCap + kThreads + 1];
     int32_t* keys = smem;
     int32_t* lo = smem + kCap;
@@ -82,7 +96,10 @@ extern "C" __global__ void __launch_bounds__(256, 1) qsa_union_plan_kernel(
         if (token < 0) continue;
         const int request = token_to_req[row];
         if (request < 0) continue;
-        const int page = (request << 20) | (token >> 2);
+        const int tok_base = token & ~3;
+        const int page_idx = tok_base / page_tokens;
+        const int phys = block_table[static_cast<int64_t>(request) * table_width + page_idx];
+        const int page = phys * page_tokens + (tok_base - page_idx * page_tokens);
         const int bit = query * 4 + (token & 3);
         const int word_base = (query < 8) ? base_lo : base_hi;
         const int shift = (query < 8) ? bit : bit - 32;
@@ -132,13 +149,6 @@ extern "C" __global__ void __launch_bounds__(256, 1) qsa_union_plan_kernel(
     }
 }
 
-
-using h2 = _Float16 __attribute__((ext_vector_type(2)));
-using h4 = _Float16 __attribute__((ext_vector_type(4)));
-using v4f = float __attribute__((ext_vector_type(4)));
-struct __align__(16) h8 {
-    h4 a, b;
-};
 
 namespace attn {
 
@@ -193,6 +203,7 @@ __device__ __forceinline__ h4 dequant4(uint32_t raw, float scale, float bias) {
     return r;
 }
 
+
 // Reduce four per-lane values over the sixteen lanes that share lane >> 4.
 __device__ __forceinline__ void butterfly16(float* v, bool is_sum) {
     const int lane = __builtin_amdgcn_workitem_id_x() & 63;
@@ -222,8 +233,6 @@ __global__ void __launch_bounds__(256, 1) qsa_union_attn_impl(
     const int32_t* __restrict__ masks,
     const int32_t* __restrict__ counts,
     int cap,
-    const int32_t* __restrict__ block_table,
-    int table_width,
     _Float16* __restrict__ out,
     int64_t o_row_stride,
     int64_t o_head_stride,
@@ -279,21 +288,23 @@ __global__ void __launch_bounds__(256, 1) qsa_union_attn_impl(
     const int sdims = (is_v ? ((tid >> 4) & 7) : (tid & 7)) << 5;
     const int soff = sdims >> 7;  // scale index: 128-channel group
 
+    auto slot_base = [&](uint32_t slot) {
+        const int page = slot / page_tokens;
+        const int tok = slot - page * page_tokens + (skey & 3);
+        return cache + static_cast<int64_t>(page) * cache_page_stride +
+               static_cast<int64_t>(tok) * cache_token_stride + (is_v ? half : 0);
+    };
     auto fetch = [&](int t, int4* raw, float& scale) {
         const int idx = t * (kKeys / kBlockTk) + (skey >> 2);
-        const uint32_t entry =
-            static_cast<uint32_t>(pages[static_cast<int64_t>(group) * cap + min(idx, count - 1)]);
-        const int request = entry >> 20;
-        const int blk = entry & 0xFFFFF;
-        // Blocks of four tokens never straddle a page (page_tokens is a multiple
-        // of four): the hybrid KV manager aligns pages to the mamba block, so
-        // the page size is a runtime value (16 or 1104 on the Qwen4 recipes).
-        const int tok_base = blk * kBlockTk;
-        const int page_idx = tok_base / page_tokens;
-        const int page = block_table[static_cast<int64_t>(request) * table_width + page_idx];
-        const int tok = tok_base - page_idx * page_tokens + (skey & 3);
-        const int8_t* base = cache + static_cast<int64_t>(page) * cache_page_stride +
-                             static_cast<int64_t>(tok) * cache_token_stride + (is_v ? half : 0);
+        const uint32_t slot = static_cast<uint32_t>(
+            pages[static_cast<int64_t>(group) * cap + min(idx, count - 1)]);
+        const int8_t* base = slot_base(slot);
+        raw[0] = *reinterpret_cast<const int4*>(base + sdims);
+        raw[1] = *reinterpret_cast<const int4*>(base + sdims + 16);
+        scale = reinterpret_cast<const h2*>(base + kDim)[0][soff];
+    };
+    auto fetch_slot = [&](uint32_t slot, int4* raw, float& scale) {
+        const int8_t* base = slot_base(slot);
         raw[0] = *reinterpret_cast<const int4*>(base + sdims);
         raw[1] = *reinterpret_cast<const int4*>(base + sdims + 16);
         scale = reinterpret_cast<const h2*>(base + kDim)[0][soff];
@@ -331,72 +342,66 @@ __global__ void __launch_bounds__(256, 1) qsa_union_attn_impl(
     float m[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
     float l[4] = {0.f, 0.f, 0.f, 0.f};
 
-    const int tiles = (count + (kKeys / kBlockTk) - 1) / (kKeys / kBlockTk);
-    int4 raw[2];
-    float scale;
-    fetch(0, raw, scale);
-    stage(0, raw, scale);
-    __syncthreads();
-
     const int entry_lane = (lane & 15) >> 2;  // planner entry this lane's key belongs to
     const int qi = wave * 4 + (lane >> 4);    // query index of this lane's four rows
     const uint32_t bit = 1u << (((qi & 7) << 2) | (lane & 3));
 
-    for (int t = 0; t < tiles; ++t) {
-        // The next tile's K/V bytes are prefetched into registers here and
-        // dequantized after this tile's compute, so the global-load latency
-        // hides behind the MFMA work. One staging buffer: the tile's reads and
-        // the next tile's writes are separated by barriers.
-        int4 nraw[2] = {};
-        float nscale = 0.f;
-        if (t + 1 < tiles) fetch(t + 1, nraw, nscale);
-        const int buf = 0;
+    auto mask_word = [&](int t) {
         const int idx = t * (kKeys / kBlockTk) + entry_lane;
-        uint32_t mword = 0;
-        if (idx < count) {
-            mword = static_cast<uint32_t>(
-                masks[(static_cast<int64_t>(group) * 2 + (qi >> 3)) * cap + idx]);
-        }
-        const bool valid = (mword & bit) != 0;
-
-        // S = Q K^T: lane l's C element i is (row 4*(l>>4) + i, key l & 15).
-        const _Float16* const kt = buf ? kt1 : kt0;
-        const _Float16* const vt = buf ? vt1 : vt0;
-        // S = Q K^T: lane l's C element i is (row 4*(l>>4) + i, key l & 15).
-        // Eight independent two-step chains: the MFMA latency (~300 cycles on
-        // this part) dominates a long dependent chain.
+        if (idx >= count) return 0u;
+        return static_cast<uint32_t>(
+            masks[(static_cast<int64_t>(group) * 2 + (qi >> 3)) * cap + idx]);
+    };
+    // S = Q K^T for one tile as eight independent two-step MFMA chains: the
+    // MFMA latency (~300 cycles here) dominates a dependent chain.
+    struct Scores {
+        float v[4];
+    };
+    // S = Q K^T for one tile as eight independent two-step MFMA chains: the
+    // MFMA latency (~300 cycles here) dominates a dependent chain.
+    auto tile_scores_pre = [&](const _Float16* kt) {
         v4f s8[8];
         #pragma unroll
         for (int c = 0; c < 8; ++c) s8[c] = v4f{0.f, 0.f, 0.f, 0.f};
         #pragma unroll
         for (int c = 0; c < 8; ++c) {
-            const h4 kb = *reinterpret_cast<const h4*>(kt + (lane & 15) * kKStride + c * 16 + (lane >> 4) * 4);
+            const h4 kb = *reinterpret_cast<const h4*>(
+                kt + (lane & 15) * kKStride + c * 16 + (lane >> 4) * 4);
             s8[c] = __builtin_amdgcn_mfma_f32_16x16x16f16(qa[c], kb, s8[c], 0, 0, 0);
         }
         #pragma unroll
         for (int c = 0; c < 8; ++c) {
-            const h4 kb = *reinterpret_cast<const h4*>(kt + (lane & 15) * kKStride + (c + 8) * 16 + (lane >> 4) * 4);
+            const h4 kb = *reinterpret_cast<const h4*>(
+                kt + (lane & 15) * kKStride + (c + 8) * 16 + (lane >> 4) * 4);
             s8[c] = __builtin_amdgcn_mfma_f32_16x16x16f16(qa[c + 8], kb, s8[c], 0, 0, 0);
         }
         v4f s = s8[0];
         #pragma unroll
         for (int c = 1; c < 8; ++c) s += s8[c];
-        float sc[4], rmax[4];
+        return s;
+    };
+    auto apply_mask = [&](v4f s, uint32_t mword, bool ok) {
+        const bool valid = ok && (mword & bit) != 0;
+        Scores r;
+        for (int i = 0; i < 4; ++i) r.v[i] = valid ? s[i] * scale_log2 : -INFINITY;
+        return r;
+    };
+    // Online-softmax update for one or two score sets (32 keys per update when
+    // two tiles are given), returning the probabilities to stage.
+    auto softmax_update = [&](Scores a, Scores b, bool has_b, float (&pA)[4], float (&pB)[4]) {
+        float rmax[4];
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float v = valid ? s[i] * scale_log2 : -INFINITY;
-            sc[i] = v;
-            rmax[i] = v;
-        }
+        for (int i = 0; i < 4; ++i) rmax[i] = has_b ? fmaxf(a.v[i], b.v[i]) : a.v[i];
         butterfly16(rmax, false);
-        float alpha[4], p[4], psum[4];
+        float alpha[4], psum[4];
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const float mn = fmaxf(m[i], rmax[i]);
             alpha[i] = m[i] == -INFINITY ? 0.f : exp2f(m[i] - mn);
             m[i] = mn;
-            p[i] = sc[i] == -INFINITY ? 0.f : exp2f(sc[i] - mn);
-            psum[i] = p[i];
+            pA[i] = a.v[i] == -INFINITY ? 0.f : exp2f(a.v[i] - mn);
+            pB[i] = has_b && b.v[i] != -INFINITY ? exp2f(b.v[i] - mn) : 0.f;
+            psum[i] = pA[i] + pB[i];
         }
         butterfly16(psum, true);
         #pragma unroll
@@ -408,7 +413,9 @@ __global__ void __launch_bounds__(256, 1) qsa_union_attn_impl(
                 for (int i = 0; i < 4; ++i) acc[d][i] *= alpha[i];
             }
         }
-        // P through LDS as the A operand: lane l needs row (l & 15), keys (l >> 4)*4 .. +3.
+    };
+    // Stage P through LDS as the A operand, then P.V over one tile's V^T.
+    auto pv = [&](const _Float16* vt, const float (&p)[4]) {
         h4 pa;
         {
             _Float16* ps = pstage + wave * kKeys * kKeys + (lane >> 4) * 4 * kKeys + (lane & 15);
@@ -418,13 +425,12 @@ __global__ void __launch_bounds__(256, 1) qsa_union_attn_impl(
             pa = *reinterpret_cast<const h4*>(
                 pstage + wave * kKeys * kKeys + (lane & 15) * kKeys + (lane >> 4) * 4);
         }
-        // B = V^T[dim l & 15][keys (l >> 4)*4 .. +3], rows 40 bytes apart.
+        // B = V^T[dim l & 15][keys (l >> 4)*4 .. +3], rows 40 bytes apart;
         // operands are read three dim-tiles ahead of use.
         h4 vb[3];
         #pragma unroll
         for (int d = 0; d < 3; ++d) {
-            vb[d] = *reinterpret_cast<const h4*>(
-                vt + (d * 16 + (lane & 15)) * kVStride + (lane >> 4) * 4);
+            vb[d] = *reinterpret_cast<const h4*>(vt + (d * 16 + (lane & 15)) * kVStride + (lane >> 4) * 4);
         }
         #pragma unroll
         for (int d = 0; d < kDim / 16; ++d) {
@@ -434,11 +440,69 @@ __global__ void __launch_bounds__(256, 1) qsa_union_attn_impl(
                     vt + ((d + 3) * 16 + (lane & 15)) * kVStride + (lane >> 4) * 4);
             }
         }
+    };
+
+    const int tiles = (count + (kKeys / kBlockTk) - 1) / (kKeys / kBlockTk);
+    // Two tiles per iteration: one softmax update over 32 keys and one barrier
+    // pair per 32 keys. Even tiles live in the first K/V buffers, odd tiles in
+    // the second (constant bases; a runtime-selected LDS base miscompiled).
+    int4 rawA[2], rawB[2];
+    float scA = 0.f, scB = 0.f;
+    fetch(0, rawA, scA);
+    stage(0, rawA, scA);
+    if (tiles > 1) {
+        fetch(1, rawB, scB);
+        stage(1, rawB, scB);
+    }
+    __syncthreads();
+    // Per pair: issue this pair's mask words and the next pair's cache entries
+    // before any MFMA work, consume them across the compute phases, and issue
+    // the next pair's K/V loads only once its entries have arrived.
+    for (int t = 0; t + 1 < tiles; t += 2) {
+        const int iA = min(t * (kKeys / kBlockTk) + entry_lane, count - 1);
+        const int iB = min((t + 1) * (kKeys / kBlockTk) + entry_lane, count - 1);
+        // The staging threads are indexed by skey (K: 0..15 over tid 0..127,
+        // V: 0..15 over tid 128..255), not by the wavefront lane.
+        const int iA2 = min((t + 2) * (kKeys / kBlockTk) + (skey >> 2), count - 1);
+        const int iB2 = min((t + 3) * (kKeys / kBlockTk) + (skey >> 2), count - 1);
+        const int64_t mbase = static_cast<int64_t>(group) * 2 * cap + (qi >> 3) * cap;
+        const int64_t pbase = static_cast<int64_t>(group) * cap;
+        // The mask words and the next pair's entries are independent loads;
+        // issued here so their latency overlaps the S work below (the
+        // compiler defers their waits to first use).
+        const uint32_t mwA = masks[mbase + iA];
+        const uint32_t mwB = masks[mbase + iB];
+        const uint32_t entA = pages[pbase + iA2];
+        const uint32_t entB = pages[pbase + iB2];
+        const bool okA = t * (kKeys / kBlockTk) + entry_lane < count;
+        const bool okB = (t + 1) * (kKeys / kBlockTk) + entry_lane < count;
+
+        v4f sa = tile_scores_pre(kt0);
+        Scores sa_m = apply_mask(sa, mwA, okA);
+        v4f sb = tile_scores_pre(kt1);
+        Scores sb_m = apply_mask(sb, mwB, okB);
+        float pA[4], pB[4];
+        softmax_update(sa_m, sb_m, true, pA, pB);
+        pv(vt0, pA);
+        pv(vt1, pB);
+        // Next pair's K/V: the entries are already in registers, so these are
+        // single-level dependent loads.
+        int4 nA[2], nB[2];
+        float nscA = 0.f, nscB = 0.f;
+        if (t + 2 < tiles) fetch_slot(entA, nA, nscA);
+        if (t + 3 < tiles) fetch_slot(entB, nB, nscB);
         __syncthreads();
-        if (t + 1 < tiles) {
-            stage(0, nraw, nscale);
-            __syncthreads();
-        }
+        if (t + 2 < tiles) stage(0, nA, nscA);
+        if (t + 3 < tiles) stage(1, nB, nscB);
+        __syncthreads();
+    }
+    if (tiles & 1) {
+        // A trailing even tile was staged into the first buffers.
+        const uint32_t mw = mask_word(tiles - 1);
+        const Scores sa = apply_mask(tile_scores_pre(kt0), mw, true);
+        float pA[4], pB[4];
+        softmax_update(sa, sa, false, pA, pB);
+        pv(vt0, pA);
     }
 
     // C element i of lane l is local row 4*(l >> 4) + i (token 4*wave + l >> 4,
@@ -466,7 +530,9 @@ void qsa_union_plan(aiter_tensor_t& indices,
                     aiter_tensor_t& pages,
                     aiter_tensor_t& masks,
                     aiter_tensor_t& counts,
-                    aiter_tensor_t& token_to_req)
+                    aiter_tensor_t& token_to_req,
+                    aiter_tensor_t& block_table,
+                    int64_t page_tokens)
 {
     const int rows = static_cast<int>(indices.size(0));
     const int width = static_cast<int>(indices.size(1));
@@ -479,6 +545,8 @@ void qsa_union_plan(aiter_tensor_t& indices,
     AITER_CHECK(counts.size(0) == pages.size(0), "counts must have one entry per group");
     AITER_CHECK(indices.stride(1) == 1 && pages.stride(1) == 1 && masks.stride(2) == 1 && token_to_req.stride(0) == 1,
                 "indices/pages/masks/token_to_req need unit strides");
+    AITER_CHECK(block_table.dtype() == AITER_DTYPE_i32 && block_table.stride(1) == 1, "block_table must be int32 with unit stride");
+    AITER_CHECK(page_tokens > 0 && page_tokens % 4 == 0, "page_tokens must be a positive multiple of four");
     if (rows == 0) return;
     const HipDeviceGuard device_guard(indices.device_id);
     const hipStream_t stream = aiter::getCurrentHIPStream();
@@ -488,6 +556,9 @@ void qsa_union_plan(aiter_tensor_t& indices,
         static_cast<int32_t*>(masks.data_ptr()),
         static_cast<int32_t*>(counts.data_ptr()),
         static_cast<const int32_t*>(token_to_req.data_ptr()),
+        static_cast<const int32_t*>(block_table.data_ptr()),
+        static_cast<int>(block_table.size(1)),
+        static_cast<int>(page_tokens),
         rows,
         width);
 }
@@ -497,7 +568,6 @@ void qsa_union_attn(aiter_tensor_t& q,
                     aiter_tensor_t& pages,
                     aiter_tensor_t& masks,
                     aiter_tensor_t& counts,
-                    aiter_tensor_t& block_table,
                     aiter_tensor_t& out,
                     double scale_log2)
 {
@@ -515,7 +585,6 @@ void qsa_union_attn(aiter_tensor_t& q,
     AITER_CHECK(q.stride(0) % 4 == 0 && q.stride(1) % 4 == 0 && out.stride(0) % 4 == 0 && out.stride(1) % 4 == 0,
                 "q/out strides must be multiples of four elements");
     AITER_CHECK(pages.size(1) == kCap, "pages must have cap ", kCap, " columns");
-    AITER_CHECK(block_table.dtype() == AITER_DTYPE_i32 && block_table.stride(1) == 1, "block_table must be int32 with unit stride");
     if (rows == 0) return;
     const HipDeviceGuard device_guard(q.device_id);
     const hipStream_t stream = aiter::getCurrentHIPStream();
@@ -532,8 +601,6 @@ void qsa_union_attn(aiter_tensor_t& q,
         static_cast<const int32_t*>(masks.data_ptr()),
         static_cast<const int32_t*>(counts.data_ptr()),
         kCap,
-        static_cast<const int32_t*>(block_table.data_ptr()),
-        static_cast<int>(block_table.size(1)),
         static_cast<_Float16*>(out.data_ptr()),
         out.stride(0),
         out.stride(1),
