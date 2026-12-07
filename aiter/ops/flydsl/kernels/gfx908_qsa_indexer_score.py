@@ -9,12 +9,18 @@ block and consumed by four full 16x16x16 MFMA tiles per k step. The epilogue
 applies the per-head relu, sums the four heads in fp32, divides by the score
 divisor and packs (score bits << 32) | (0x7FFFFFFF - column), the key format
 of the radix selector; columns outside a row's visible range or on an invalid
-page are -1. Scores match the Triton tiled kernel up to the fp32 summation
-order (the same eight chained MFMA steps per (row, key)). Blocks whose
-sixteen rows span several requests (the uniform path shares one page table
-row) score one wavefront per token instead, with the key tiles staged per
-wavefront. The Triton kernel `_qsa_mqa_paged_tiled_kernel` in int8-vllm is
-the reference this port is validated against.
+page are -1. On row blocks where the Triton tiled kernel takes its uniform
+path the scores are bit-identical (the same eight chained MFMA steps and the
+same sequential head sum per (row, key)). Where Triton takes its one-row
+path (a 32-row block spanning requests) the two differ by at most one fp32
+ulp on ~5% of keys -- both have the same 1.4e-6 maximum error against an
+fp64 reference; Triton's own two paths differ by the same amount. Blocks
+whose sixteen rows span several requests (the uniform path shares one page
+table row) score one wavefront per token instead, with the key tiles staged
+per wavefront. The Triton kernel `_qsa_mqa_paged_tiled_kernel` in
+int8-vllm is the reference this port is validated against; serve it with
+VLLM_QSA_FLYDSL_SCORE=0 to get that reference. The wrapper narrows int64
+metadata tensors (serving builds logical_positions as int64) to int32.
 """
 
 from functools import cache
@@ -347,12 +353,23 @@ def qsa_indexer_score(
         raise ValueError("expected fp16 q/k_cache and int64 logits")
     if q.stride(2) != 1 or k_cache.stride(3) != 1 or page_table.stride(1) != 1:
         raise ValueError("q, k_cache and page_table must be unit-stride along their last dim")
+    # The kernel reads the metadata as int32. Serving builds logical_positions
+    # as int64 (Triton inferred the dtype from the tensor); narrow any int64
+    # input, whose values are all below 2**31, instead of reading half words.
+    meta = []
+    for t in (page_table, token_to_req, positions, seq_lens):
+        if t.dtype == torch.int64:
+            t = t.to(torch.int32)
+        if t.dtype != torch.int32:
+            raise ValueError("page_table, token_to_req, positions and seq_lens must be int32 or int64")
+        meta.append(t)
+    page_table, token_to_req, positions, seq_lens = meta
     ptrs = [
         flyc.from_c_void_p(fx.Float16, t.data_ptr(), assumed_align=16)
         for t in (q, k_cache)
     ] + [
         flyc.from_c_void_p(fx.Int32, t.data_ptr(), assumed_align=4)
-        for t in (page_table, token_to_req, positions, seq_lens)
+        for t in meta
     ] + [
         flyc.from_c_void_p(fx.Int64, logits.data_ptr(), assumed_align=8),
         flyc.from_c_void_p(fx.Int32, visible_out.data_ptr(), assumed_align=4),
