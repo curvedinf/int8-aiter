@@ -149,6 +149,11 @@ constexpr int kKeys = 16;    // keys per tile
 constexpr int kRows = 16;    // query rows per group
 constexpr int kBlockTk = 4;  // tokens per planner block
 constexpr int kTileHalves = kKeys * kDim;
+// LDS row strides in halves. K rows are padded so the sixteen keys of a read
+// spread over all 32 banks (512-byte rows would all alias to the same eight);
+// the transposed V rows use a 40-byte stride for the same reason.
+constexpr int kKStride = 264;
+constexpr int kVStride = 20;
 
 __device__ __forceinline__ float from_bits(uint32_t v) {
     return __builtin_bit_cast(float, v);
@@ -211,6 +216,7 @@ __global__ void __launch_bounds__(256, 1) qsa_union_attn_impl(
     const int8_t* __restrict__ cache,
     int64_t cache_page_stride,
     int64_t cache_token_stride,
+    int page_tokens,
     int half,
     const int32_t* __restrict__ pages,
     const int32_t* __restrict__ masks,
@@ -226,12 +232,14 @@ __global__ void __launch_bounds__(256, 1) qsa_union_attn_impl(
     // One shared allocation with explicit offsets: the compiler may overlap the
     // lifetimes of separate function-local __shared__ arrays, which corrupted the
     // second K/V buffers.
-    __shared__ __align__(16) _Float16 smem[4 * kTileHalves + kWaves * kKeys * kKeys];
+    constexpr int kKBytesHalves = kKeys * kKStride;
+    constexpr int kVHalves = kDim * kVStride;
+    __shared__ __align__(16) _Float16 smem[2 * kKBytesHalves + 2 * kVHalves + kWaves * kKeys * kKeys];
     _Float16* const kt0 = smem;
-    _Float16* const kt1 = smem + kTileHalves;
-    _Float16* const vt0 = smem + 2 * kTileHalves;
-    _Float16* const vt1 = smem + 3 * kTileHalves;
-    _Float16* const pstage = smem + 4 * kTileHalves;
+    _Float16* const kt1 = smem + kKBytesHalves;
+    _Float16* const vt0 = smem + 2 * kKBytesHalves;
+    _Float16* const vt1 = smem + 2 * kKBytesHalves + kVHalves;
+    _Float16* const pstage = smem + 2 * kKBytesHalves + 2 * kVHalves;
     const int tid = threadIdx.x;
     const int lane = tid & 63;
     const int wave = tid >> 6;
@@ -264,9 +272,8 @@ __global__ void __launch_bounds__(256, 1) qsa_union_attn_impl(
 
     // Staging split: threads 0-127 dequantize K, 128-255 V; each thread takes
     // 32 consecutive dims of one of the sixteen keys (two 16-byte loads). K is
-    // stored [key][dim]; V is stored transposed [dim][key] because the P.V
-    // MFMA contracts over keys, with key ^ 4*(dim >> 5) so the 16-bit stores
-    // are conflict-free and each lane's 8-byte operand read stays contiguous.
+    // stored [key][dim] (528-byte rows); V is stored transposed [dim][key]
+    // (40-byte rows) because the P.V MFMA contracts over keys.
     const bool is_v = tid >= 128;
     const int skey = is_v ? (tid & 15) : ((tid & 127) >> 3);
     const int sdims = (is_v ? ((tid >> 4) & 7) : (tid & 7)) << 5;
@@ -278,8 +285,13 @@ __global__ void __launch_bounds__(256, 1) qsa_union_attn_impl(
             static_cast<uint32_t>(pages[static_cast<int64_t>(group) * cap + min(idx, count - 1)]);
         const int request = entry >> 20;
         const int blk = entry & 0xFFFFF;
-        const int page = block_table[static_cast<int64_t>(request) * table_width + (blk >> 2)];
-        const int tok = ((blk & 3) << 2) | (skey & 3);
+        // Blocks of four tokens never straddle a page (page_tokens is a multiple
+        // of four): the hybrid KV manager aligns pages to the mamba block, so
+        // the page size is a runtime value (16 or 1104 on the Qwen4 recipes).
+        const int tok_base = blk * kBlockTk;
+        const int page_idx = tok_base / page_tokens;
+        const int page = block_table[static_cast<int64_t>(request) * table_width + page_idx];
+        const int tok = tok_base - page_idx * page_tokens + (skey & 3);
         const int8_t* base = cache + static_cast<int64_t>(page) * cache_page_stride +
                              static_cast<int64_t>(tok) * cache_token_stride + (is_v ? half : 0);
         raw[0] = *reinterpret_cast<const int4*>(base + sdims);
@@ -290,7 +302,7 @@ __global__ void __launch_bounds__(256, 1) qsa_union_attn_impl(
         const float bias = -128.0f * scale;
         const uint32_t* w = reinterpret_cast<const uint32_t*>(raw);
         if (!is_v) {
-            _Float16* dst = (buf ? kt1 : kt0) + skey * kDim + sdims;
+            _Float16* dst = (buf ? kt1 : kt0) + skey * kKStride + sdims;
             #pragma unroll
             for (int c = 0; c < 4; ++c) {  // 16 dims per 32-byte store
                 h8 v;
@@ -299,15 +311,16 @@ __global__ void __launch_bounds__(256, 1) qsa_union_attn_impl(
                 *reinterpret_cast<h8*>(dst + c * 8) = v;
             }
         } else {
-            _Float16* dst = (buf ? vt1 : vt0) + sdims * kKeys + (skey ^ (4 * (sdims >> 5)));
+            _Float16* base = (buf ? vt1 : vt0) + sdims * kVStride + skey;
             #pragma unroll
-            for (int c = 0; c < 8; ++c) {
+            for (int cc = 0; cc < 8; ++cc) {
+                const int c = (cc + (sdims >> 5)) & 7;
                 const h4 v = dequant4(w[c], scale, bias);
+                _Float16* dst = base + c * 4 * kVStride;
                 dst[0] = v[0];
-                dst[kKeys] = v[1];
-                dst[2 * kKeys] = v[2];
-                dst[3 * kKeys] = v[3];
-                dst += 4 * kKeys;
+                dst[kVStride] = v[1];
+                dst[2 * kVStride] = v[2];
+                dst[3 * kVStride] = v[3];
             }
         }
     };
@@ -357,12 +370,12 @@ __global__ void __launch_bounds__(256, 1) qsa_union_attn_impl(
         for (int c = 0; c < 8; ++c) s8[c] = v4f{0.f, 0.f, 0.f, 0.f};
         #pragma unroll
         for (int c = 0; c < 8; ++c) {
-            const h4 kb = *reinterpret_cast<const h4*>(kt + (lane & 15) * kDim + c * 16 + (lane >> 4) * 4);
+            const h4 kb = *reinterpret_cast<const h4*>(kt + (lane & 15) * kKStride + c * 16 + (lane >> 4) * 4);
             s8[c] = __builtin_amdgcn_mfma_f32_16x16x16f16(qa[c], kb, s8[c], 0, 0, 0);
         }
         #pragma unroll
         for (int c = 0; c < 8; ++c) {
-            const h4 kb = *reinterpret_cast<const h4*>(kt + (lane & 15) * kDim + (c + 8) * 16 + (lane >> 4) * 4);
+            const h4 kb = *reinterpret_cast<const h4*>(kt + (lane & 15) * kKStride + (c + 8) * 16 + (lane >> 4) * 4);
             s8[c] = __builtin_amdgcn_mfma_f32_16x16x16f16(qa[c + 8], kb, s8[c], 0, 0, 0);
         }
         v4f s = s8[0];
@@ -388,32 +401,37 @@ __global__ void __launch_bounds__(256, 1) qsa_union_attn_impl(
         butterfly16(psum, true);
         #pragma unroll
         for (int i = 0; i < 4; ++i) l[i] = fmaf(l[i], alpha[i], psum[i]);
-        #pragma unroll
-        for (int d = 0; d < kDim / 16; ++d) {
+        {
             #pragma unroll
-            for (int i = 0; i < 4; ++i) acc[d][i] *= alpha[i];
+            for (int d = 0; d < kDim / 16; ++d) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) acc[d][i] *= alpha[i];
+            }
         }
         // P through LDS as the A operand: lane l needs row (l & 15), keys (l >> 4)*4 .. +3.
-        _Float16* ps = pstage + wave * kKeys * kKeys + (lane >> 4) * 4 * kKeys + (lane & 15);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) ps[i * kKeys] = static_cast<_Float16>(p[i]);
-        asm volatile("s_waitcnt lgkmcnt(0)");
-        const h4 pa = *reinterpret_cast<const h4*>(
-            pstage + wave * kKeys * kKeys + (lane & 15) * kKeys + (lane >> 4) * 4);
-        // B = V^T[dim l & 15][keys (l >> 4)*4 .. +3] in the swizzled layout;
+        h4 pa;
+        {
+            _Float16* ps = pstage + wave * kKeys * kKeys + (lane >> 4) * 4 * kKeys + (lane & 15);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) ps[i * kKeys] = static_cast<_Float16>(p[i]);
+            asm volatile("s_waitcnt lgkmcnt(0)");
+            pa = *reinterpret_cast<const h4*>(
+                pstage + wave * kKeys * kKeys + (lane & 15) * kKeys + (lane >> 4) * 4);
+        }
+        // B = V^T[dim l & 15][keys (l >> 4)*4 .. +3], rows 40 bytes apart.
         // operands are read three dim-tiles ahead of use.
         h4 vb[3];
         #pragma unroll
         for (int d = 0; d < 3; ++d) {
             vb[d] = *reinterpret_cast<const h4*>(
-                vt + (d * 16 + (lane & 15)) * kKeys + (((lane >> 4) ^ (d >> 1)) << 2));
+                vt + (d * 16 + (lane & 15)) * kVStride + (lane >> 4) * 4);
         }
         #pragma unroll
         for (int d = 0; d < kDim / 16; ++d) {
             acc[d] = __builtin_amdgcn_mfma_f32_16x16x16f16(pa, vb[d % 3], acc[d], 0, 0, 0);
             if (d + 3 < kDim / 16) {
                 vb[d % 3] = *reinterpret_cast<const h4*>(
-                    vt + ((d + 3) * 16 + (lane & 15)) * kKeys + (((lane >> 4) ^ ((d + 3) >> 1)) << 2));
+                    vt + ((d + 3) * 16 + (lane & 15)) * kVStride + (lane >> 4) * 4);
             }
         }
         __syncthreads();
@@ -492,7 +510,7 @@ void qsa_union_attn(aiter_tensor_t& q,
     AITER_CHECK(heads == 4 && dim == 256, "qsa_union_attn supports 4 heads x 256 dims per rank");
     AITER_CHECK(cache.dim() == 4 && cache.size(1) == 1, "cache must be [pages, 1, page_size, width]");
     AITER_CHECK(cache.size(3) == 2 * ((dim + 2 * (dim / 128) + 15) / 16) * 16, "cache width does not match a G128 slot");
-    AITER_CHECK(cache.size(2) == 16, "cache page size must be 16");
+    AITER_CHECK(cache.size(2) % 4 == 0, "cache page size must be a multiple of four tokens");
     AITER_CHECK(cache.stride(3) == 1 && q.stride(2) == 1 && out.stride(2) == 1, "unit strides required on the last dim");
     AITER_CHECK(q.stride(0) % 4 == 0 && q.stride(1) % 4 == 0 && out.stride(0) % 4 == 0 && out.stride(1) % 4 == 0,
                 "q/out strides must be multiples of four elements");
@@ -508,6 +526,7 @@ void qsa_union_attn(aiter_tensor_t& q,
         static_cast<const int8_t*>(cache.data_ptr()),
         cache.stride(0),
         cache.stride(2),
+        static_cast<int>(cache.size(2)),
         half,
         static_cast<const int32_t*>(pages.data_ptr()),
         static_cast<const int32_t*>(masks.data_ptr()),

@@ -27,10 +27,11 @@ void qsa_union_plan(aiter_tensor_t& indices,
                     aiter_tensor_t& counts,
                     aiter_tensor_t& token_to_req);
 
-// q: (rows, 4, 256) fp16; out same shape. cache: (pages, 1, 16, width) int8
-// with one G128 slot per token: K | K scales | V | V scales (width = 2 * half,
-// half a multiple of 16). block_table: (requests, table_width) int32 physical
-// page per sixteen-token page. scale_log2 = head_dim**-0.5 * log2(e).
+// q: (rows, 4, 256) fp16; out same shape. cache: (pages, 1, page_tokens, width)
+// int8 with one G128 slot per token: K | K scales | V | V scales (width =
+// 2 * half, half a multiple of 16; page_tokens a multiple of four).
+// block_table: (requests, table_width) int32 physical page per logical page.
+// scale_log2 = head_dim**-0.5 * log2(e).
 void qsa_union_attn(aiter_tensor_t& q,
                     aiter_tensor_t& cache,
                     aiter_tensor_t& pages,
