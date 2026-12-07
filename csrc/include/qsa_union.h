@@ -15,7 +15,9 @@ namespace aiter {
 // indices: (rows, width) int32 logical token positions per query row (-1 pads).
 // token_to_req: (rows,) int32 request id per row (-1 pads). A group of sixteen
 // rows may straddle requests. block_table: (requests, table_width) int32
-// physical page per logical page of page_tokens tokens.
+// physical page per logical page of page_tokens tokens; num_pages = physical
+// pages in the cache. Selections that resolve outside the table or the cache
+// are dropped (their mask bits stay zero).
 // pages: (groups, 4096) int32, written: resolved cache slots = physical page *
 // page_tokens + first token of each four-token block in the group's union.
 // masks: (groups, 2, 4096) int32, written: bit query*4 + token_in_block, word
@@ -28,7 +30,8 @@ void qsa_union_plan(aiter_tensor_t& indices,
                     aiter_tensor_t& counts,
                     aiter_tensor_t& token_to_req,
                     aiter_tensor_t& block_table,
-                    int64_t page_tokens);
+                    int64_t page_tokens,
+                    int64_t num_pages);
 
 // q: (rows, 4, 256) fp16; out same shape. cache: (pages, 1, page_tokens, width)
 // int8 with one G128 slot per token: K | K scales | V | V scales (width =
@@ -55,7 +58,8 @@ void qsa_union_attn(aiter_tensor_t& q,
           py::arg("counts"),                                                                      \
           py::arg("token_to_req"),                                                                 \
           py::arg("block_table"),                                                                   \
-          py::arg("page_tokens"));                                                                  \
+          py::arg("page_tokens"),                                                                   \
+          py::arg("num_pages"));                                                                    \
     m.def("qsa_union_attn",                                                                      \
           &aiter::qsa_union_attn,                                                                 \
           "qsa_union_attn",                                                                       \

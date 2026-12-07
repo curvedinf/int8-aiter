@@ -19,6 +19,7 @@ def qsa_union_plan(
     token_to_req: Tensor,
     block_table: Tensor,
     page_tokens: int,
+    num_pages: int,
 ) -> None: ...
 
 

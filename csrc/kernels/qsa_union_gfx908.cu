@@ -61,6 +61,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) qsa_union_plan_kernel(
     const int32_t* __restrict__ block_table,
     int table_width,
     int page_tokens,
+    int num_pages,
     int rows,
     int width) {
     __shared__ int32_t smem[3 * kCap + kThreads + 1];
@@ -96,9 +97,14 @@ extern "C" __global__ void __launch_bounds__(256, 1) qsa_union_plan_kernel(
         if (token < 0) continue;
         const int request = token_to_req[row];
         if (request < 0) continue;
+        // Out-of-range selections (page beyond the table, unallocated page)
+        // are dropped like the Triton kernel's validity masks; their mask bits
+        // stay zero, so the attention ignores them.
         const int tok_base = token & ~3;
         const int page_idx = tok_base / page_tokens;
+        if (page_idx >= table_width) continue;
         const int phys = block_table[static_cast<int64_t>(request) * table_width + page_idx];
+        if (phys < 0 || phys >= num_pages) continue;
         const int page = phys * page_tokens + (tok_base - page_idx * page_tokens);
         const int bit = query * 4 + (token & 3);
         const int word_base = (query < 8) ? base_lo : base_hi;
@@ -532,7 +538,8 @@ void qsa_union_plan(aiter_tensor_t& indices,
                     aiter_tensor_t& counts,
                     aiter_tensor_t& token_to_req,
                     aiter_tensor_t& block_table,
-                    int64_t page_tokens)
+                    int64_t page_tokens,
+                    int64_t num_pages)
 {
     const int rows = static_cast<int>(indices.size(0));
     const int width = static_cast<int>(indices.size(1));
@@ -547,6 +554,7 @@ void qsa_union_plan(aiter_tensor_t& indices,
                 "indices/pages/masks/token_to_req need unit strides");
     AITER_CHECK(block_table.dtype() == AITER_DTYPE_i32 && block_table.stride(1) == 1, "block_table must be int32 with unit stride");
     AITER_CHECK(page_tokens > 0 && page_tokens % 4 == 0, "page_tokens must be a positive multiple of four");
+    AITER_CHECK(num_pages > 0, "num_pages must be positive");
     if (rows == 0) return;
     const HipDeviceGuard device_guard(indices.device_id);
     const hipStream_t stream = aiter::getCurrentHIPStream();
@@ -559,6 +567,7 @@ void qsa_union_plan(aiter_tensor_t& indices,
         static_cast<const int32_t*>(block_table.data_ptr()),
         static_cast<int>(block_table.size(1)),
         static_cast<int>(page_tokens),
+        static_cast<int>(num_pages),
         rows,
         width);
 }
