@@ -34,8 +34,13 @@ BLOCK_TK = 4  # tokens per planner block
 # spread over all 32 banks; the transposed V rows use a 40-byte stride.
 K_STRIDE = 264
 V_STRIDE = 20
+# Every 32-dim chunk of V^T carries 96 bytes of padding so the four chunk
+# groups of a wavefront write disjoint banks in a fixed word order (the
+# dynamic store permutation would otherwise need a select tree per word).
+V_PAD = 48
+V_CHUNK = 32 * V_STRIDE + V_PAD
 K_HALVES = KEYS * K_STRIDE
-V_HALVES = DIM * V_STRIDE
+V_HALVES = DIM * V_STRIDE + 8 * V_PAD
 P_OFF = 2 * K_HALVES + 2 * V_HALVES
 TOTAL = P_OFF + WAVES * KEYS * KEYS
 OFF_KT0 = 0
@@ -71,16 +76,6 @@ def _fselect(cond, a, b):
 
 def _fmax(a, b):
     return fx.Float32(arith.maximumf(_raw(a), _raw(b)))
-
-
-def _pick8(values, index):
-    """values[index] for a dynamic 3-bit index (balanced select tree)."""
-    bit = 1
-    while len(values) > 1:
-        cond = (index & bit) != 0
-        values = [_select(cond, values[i + 1], values[i]) for i in range(0, len(values), 2)]
-        bit <<= 1
-    return values[0]
 
 
 def _attn(
@@ -160,13 +155,14 @@ def _attn(
         slot = fx.Int32(pages[group * cap + _minimum(idx, count - 1)])
         return fetch_slot(slot)
 
+    def ubyte_f32(word, b):
+        return fx.Float32(llvm.inline_asm(T.f32, [_raw(word)], f"v_cvt_f32_ubyte{b} $0, $1", "=v,v"))
+
     def dequant4(word, scale, bias):
         word = word.bitcast(fx.Uint32) ^ fx.Uint32(0x80808080)
-        elems = []
-        for b in range(4):
-            byte = (word >> (8 * b)) & fx.Uint32(0xFF)
-            elems.append(fx.Float16(fx.math.fma(byte.to(fx.Float32), scale, bias)))
-        return fx.Vector.from_elements(elems)
+        return fx.Vector.from_elements(
+            [fx.Float16(fx.math.fma(ubyte_f32(word, b), scale, bias)) for b in range(4)]
+        )
 
     def stage(buf, raw0, raw1, scale):
         if mode & 4:
@@ -174,13 +170,11 @@ def _attn(
         bias = scale * fx.Float32(-128.0)
         words = [raw0[i] for i in range(4)] + [raw1[i] for i in range(4)]
         kbase = lds.w.ptr + (OFF_KT1 if buf else OFF_KT0) + skey * K_STRIDE + sdims
-        vbase = lds.w.ptr + (OFF_VT1 if buf else OFF_VT0) + sdims * V_STRIDE + skey
+        vbase = lds.w.ptr + (OFF_VT1 if buf else OFF_VT0) + fx.Int32(sdims >> 5) * V_CHUNK + skey
         split = scf.IfOp(_raw(is_v), has_else=True)
         with ir.InsertionPoint(split.then_block):
-            chunk = fx.Int32(sdims >> 5)
-            for cc in range(8):  # V: four dims per word, rows permuted
-                c = (chunk + cc) & 7
-                v = dequant4(_pick8(words, c), scale, bias)
+            for c in range(8):  # V: four dims per word
+                v = dequant4(words[c], scale, bias)
                 dst = vbase + c * 4 * V_STRIDE
                 for i in range(4):
                     (dst + i * V_STRIDE).store(v[i])
@@ -251,6 +245,10 @@ def _attn(
             acc[d] = fx.Vector.from_elements([acc[d][j] * alpha[j] for j in range(4)])
         return pA, pB
 
+    # V^T row (halves) of every dim tile read by P.V: sixteen consecutive
+    # dims sit in one 32-dim chunk, so the chunk pad is (d >> 1) * V_PAD.
+    vrow = [(d * 16 + l16) * V_STRIDE + (d >> 1) * V_PAD + h16 * 4 for d in range(DIM // 16)]
+
     def pv(vt, p, acc):
         if mode & 2:
             return
@@ -263,13 +261,11 @@ def _attn(
                 (lds.w.ptr + pbase + h16 * 4 * KEYS + l16 + i * KEYS).store(fx.Float16(p[i]))
             llvm.inline_asm(res=None, operands_=[], asm_string="s_waitcnt lgkmcnt(0)", constraints="", has_side_effects=True)
             pa = load4(lds.w.ptr, pbase + l16 * KEYS + h16 * 4)
-        vb = [
-            load4(lds.w.ptr, vt + (d * 16 + l16) * V_STRIDE + h16 * 4) for d in range(3)
-        ]
+        vb = [load4(lds.w.ptr, vt + vrow[d]) for d in range(3)]
         for d in range(DIM // 16):
             acc[d] = mfma(pa, vb[d % 3], acc[d])
             if d + 3 < DIM // 16:
-                vb[d % 3] = load4(lds.w.ptr, vt + ((d + 3) * 16 + l16) * V_STRIDE + h16 * 4)
+                vb[d % 3] = load4(lds.w.ptr, vt + vrow[d + 3])
 
     entry_lane = (lane & 15) >> 2  # planner entry this lane's key belongs to
     qi = wave * 4 + h16  # query index of this lane's four rows
