@@ -192,6 +192,11 @@ class GemmA8W8Tuner(GemmCommonTuner):
                     w_scale,
                     num_warmup=args.warmup,
                     num_iters=args.iters,
+                    # The torch-profiler path reports no kernel durations for
+                    # the gfx908 CK kernels in this fork (us=0.0 for every
+                    # candidate), so time with device events; the trace path
+                    # stays available for other targets.
+                    use_cuda_event=os.environ.get("AITER_TUNE_CUDA_EVENT", "1") == "1",
                 )
                 ref = gemm_a8w8_ref(
                     x,

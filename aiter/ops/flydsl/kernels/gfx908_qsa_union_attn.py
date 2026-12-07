@@ -259,7 +259,7 @@ def _attn(
         else:
             for i in range(4):
                 (lds.w.ptr + pbase + h16 * 4 * KEYS + l16 + i * KEYS).store(fx.Float16(p[i]))
-            llvm.inline_asm(res=None, operands_=[], asm_string="s_waitcnt lgkmcnt(0)", constraints="", has_side_effects=True)
+            llvm.inline_asm(res=None, operands_=[], asm_string="s_waitcnt lgkmcnt(0)", constraints="~{memory}", has_side_effects=True)
             pa = load4(lds.w.ptr, pbase + l16 * KEYS + h16 * 4)
         vb = [load4(lds.w.ptr, vt + vrow[d]) for d in range(3)]
         for d in range(DIM // 16):

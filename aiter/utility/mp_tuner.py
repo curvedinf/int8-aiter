@@ -3,6 +3,10 @@
 import math
 import multiprocessing as mp
 import time
+
+# The torch-profiler path reports no kernel durations for the gfx908 CK
+# kernels in this fork (us=0.0 for every candidate); time with device events.
+_USE_CUDA_EVENT = __import__("os").environ.get("AITER_TUNE_CUDA_EVENT", "1") == "1"
 from multiprocessing import TimeoutError as MPTimeoutError
 
 import torch
@@ -94,7 +98,9 @@ def worker(
         res = None
         us = float("inf")
         try:
-            res, us = run_perftest(func, *args, **kwargs)
+            res, us = run_perftest(
+                    func, *args, use_cuda_event=_USE_CUDA_EVENT, **kwargs
+                )
             us = round(us, 4)
 
         except (RuntimeError, ValueError) as e:
@@ -106,7 +112,9 @@ def worker(
 
         while us == 0 and retry_count < max_retries:
             print(f"!!!! us = 0, try {retry_count + 1} run")
-            res, us = run_perftest(func, *args, **kwargs)
+            res, us = run_perftest(
+                    func, *args, use_cuda_event=_USE_CUDA_EVENT, **kwargs
+                )
             retry_count += 1
         if us == 0:
             print(f"Warning: try run {max_retries} times, but still get 0!")

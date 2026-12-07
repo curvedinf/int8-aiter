@@ -1,5 +1,5 @@
 # a8w8 CK instance keep-list (gfx908) -- regenerate with
-# scripts/gen_a8w8_instance_list.py --csv aiter/configs/a8w8_tuned_gemm.csv --gfx gfx908
+# scripts/gen_a8w8_instance_list.py --csv /home/curved/int8-aiter/aiter/configs/a8w8_tuned_gemm.csv --gfx gfx908
 # 7 default + 51 tuned ids
 0
 1
