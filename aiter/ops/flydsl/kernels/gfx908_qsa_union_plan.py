@@ -313,13 +313,17 @@ def qsa_union_plan(
     block_table: torch.Tensor,
     page_tokens: int,
     num_pages: int,
+    pages: torch.Tensor | None = None,
+    masks: torch.Tensor | None = None,
+    counts: torch.Tensor | None = None,
 ):
     """Plan the union of sixteen-row groups of a [rows, width] int32 selection.
 
     Returns ``(pages, masks, counts)``: pages [groups, 4096] int32 (resolved
     cache slots), masks [groups, 2, 4096] int32 (bit ``query * 4 +
     token_in_block``; word 0 = queries 0-7), counts [groups] int32 (bit 31
-    set = the group's union overflowed the table).
+    set = the group's union overflowed the table). Caller-provided buffers
+    with at least ``groups`` rows are written in place.
     """
     if indices.dtype != torch.int32 or indices.ndim != 2 or not indices.is_cuda:
         raise ValueError("expected a CUDA int32 [rows, width] selection")
@@ -328,9 +332,15 @@ def qsa_union_plan(
     rows, width = indices.shape
     groups = (rows + Q_GROUP - 1) // Q_GROUP
     device = indices.device
-    pages = torch.empty((groups, CAP), dtype=torch.int32, device=device)
-    masks = torch.empty((groups, 2, CAP), dtype=torch.int32, device=device)
-    counts = torch.empty((groups,), dtype=torch.int32, device=device)
+    pages = pages if pages is not None else torch.empty((groups, CAP), dtype=torch.int32, device=device)
+    masks = masks if masks is not None else torch.empty((groups, 2, CAP), dtype=torch.int32, device=device)
+    counts = counts if counts is not None else torch.empty((groups,), dtype=torch.int32, device=device)
+    if (
+        pages.shape[1] != CAP
+        or masks.shape[1:] != (2, CAP)
+        or min(pages.shape[0], masks.shape[0], counts.shape[0]) < groups
+    ):
+        raise ValueError("planner output buffers must hold [groups, 4096], [groups, 2, 4096] and [groups]")
     if rows:
         pointers = [
             flyc.from_c_void_p(fx.Int32, t.data_ptr(), assumed_align=4)
