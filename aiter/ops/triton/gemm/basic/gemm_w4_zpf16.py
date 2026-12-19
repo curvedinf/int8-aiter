@@ -19,6 +19,7 @@ shape-aware default is used where none is recorded.
 
 import torch
 import triton
+from triton.runtime.errors import OutOfResources
 
 from aiter.ops.triton._triton_kernels.gemm.basic.gemm_w4_zpf16 import (
     _gemm_w4_zpf16_kernel,
@@ -113,9 +114,20 @@ def _default_config(M: int, N: int, K: int, group: int, k_offset: int = 0) -> di
     }
 
 
-# Shared memory the pipeliner may use for the staged A and packed-weight tiles,
-# below the 64 KiB a gfx908 CU has (layout conversions take the rest).
-_LDS_BUDGET_BYTES = 56 * 1024
+# Shared memory on a gfx908 CU is 64 KiB. The dot's first operand (the
+# dequantized BF16 weight tile, BLOCK_N x BLOCK_K) is resident in LDS for the
+# whole kernel, each pipeline stage holds the activation tile and the packed
+# weight tile, and layout conversions need scratch on top. The real total is
+# only known after compilation, so a launch that still overflows is retried
+# with a smaller tile (_shrink below).
+_LDS_LIMIT_BYTES = 64 * 1024
+_LDS_BUDGET_BYTES = 52 * 1024
+
+
+def _stage_bytes(config: dict, block_k: int, code_bits: int) -> int:
+    return config["BLOCK_SIZE_M"] * block_k * 2 + (
+        config["BLOCK_SIZE_N"] * block_k * code_bits
+    ) // 8
 
 
 def _fit_stages(
@@ -125,10 +137,9 @@ def _fit_stages(
     fewer than two stages fit."""
     block_k = config["BLOCK_SIZE_K"]
     while True:
-        per_stage = config["BLOCK_SIZE_M"] * block_k * 2 + config[
-            "BLOCK_SIZE_N"
-        ] * block_k * (code_bits // 8)
-        stages = max(1, min(config["num_stages"], _LDS_BUDGET_BYTES // per_stage))
+        weight_tile = config["BLOCK_SIZE_N"] * block_k * 2
+        room = _LDS_BUDGET_BYTES - weight_tile - _stage_bytes(config, block_k, code_bits)
+        stages = max(1, min(config["num_stages"], max(1, room // max(1, _stage_bytes(config, block_k, code_bits)))))
         if stages >= 2 or block_k // 2 < 16:
             break
         if not _block_k_is_valid(block_k // 2, K, group, k_offset):
@@ -136,6 +147,45 @@ def _fit_stages(
         block_k //= 2
     config["BLOCK_SIZE_K"] = block_k
     config["num_stages"] = stages
+
+
+def _shrink(config: dict, K: int, group: int, k_offset: int) -> bool:
+    """Reduce a tile that overflowed shared memory. Returns False when nothing
+    is left to shrink."""
+    if config["num_stages"] > 1:
+        config["num_stages"] = 1
+        return True
+    for key in ("BLOCK_SIZE_K", "BLOCK_SIZE_N", "BLOCK_SIZE_M"):
+        if config[key] // 2 >= 16 and (
+            key != "BLOCK_SIZE_K" or _block_k_is_valid(config[key] // 2, K, group, k_offset)
+        ):
+            config[key] //= 2
+            return True
+    return False
+
+
+# Launch configurations known to compile, keyed by every value the compiled
+# kernel depends on. A first launch that overflows shared memory is retried
+# with a smaller tile; the shape then keeps the working configuration.
+_RESOLVED: dict[tuple, dict] = {}
+
+
+def _config_key(config: dict, code_bits: int, zero_mode: int, K: int, k_offset: int):
+    return (
+        code_bits,
+        zero_mode,
+        K,
+        k_offset,
+        config["BLOCK_SIZE_M"],
+        config["BLOCK_SIZE_N"],
+        config["BLOCK_SIZE_K"],
+        config["num_stages"],
+        config["num_warps"],
+        config["GROUP_SIZE_M"],
+        config.get("waves_per_eu"),
+        config.get("matrix_instr_nonkdim"),
+        config.get("kpack"),
+    )
 
 
 def _get_config(
@@ -254,39 +304,53 @@ def _run(
     if M == 0:
         return y
 
-    grid = lambda META: (  # noqa: E731
-        triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
-    )
-    _gemm_w4_zpf16_kernel[grid](
-        x,
-        w,
-        y,
-        w_scale,
-        zp,
-        x if bias is None else bias,
-        M,
-        N,
-        K,
-        k_offset,
-        x.stride(0),
-        x.stride(1),
-        w.stride(0),
-        w.stride(1),
-        y.stride(0),
-        y.stride(1),
-        w_scale.stride(0),
-        w_scale.stride(1),
-        0 if zero_mode == _ZP_NONE else zp.stride(0),
-        0 if zero_mode == _ZP_NONE else zp.stride(1),
-        GROUP_K=group,
-        CODE_BITS=code_bits,
-        ZERO_MODE=zero_mode,
-        ADD_BIAS=bias is not None,
-        # Keep "q * scale + min" a multiply then an add: no FMA contraction.
-        enable_fp_fusion=False,
-        **config,
-    )
-    return y
+    while True:
+        key = _config_key(config, code_bits, zero_mode, K, k_offset)
+        config = _RESOLVED.get(key, config)
+        grid = lambda META: (  # noqa: E731
+            triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
+        )
+        try:
+            _gemm_w4_zpf16_kernel[grid](
+                x,
+                w,
+                y,
+                w_scale,
+                zp,
+                x if bias is None else bias,
+                M,
+                N,
+                K,
+                k_offset,
+                x.stride(0),
+                x.stride(1),
+                w.stride(0),
+                w.stride(1),
+                y.stride(0),
+                y.stride(1),
+                w_scale.stride(0),
+                w_scale.stride(1),
+                0 if zero_mode == _ZP_NONE else zp.stride(0),
+                0 if zero_mode == _ZP_NONE else zp.stride(1),
+                GROUP_K=group,
+                CODE_BITS=code_bits,
+                ZERO_MODE=zero_mode,
+                ADD_BIAS=bias is not None,
+                # Keep "q * scale + min" a multiply then an add: no FMA
+                # contraction.
+                enable_fp_fusion=False,
+                **config,
+            )
+        except OutOfResources as exc:
+            if exc.name != "shared memory" or not _shrink(config, K, group, k_offset):
+                raise
+            _LOGGER.warning(
+                "GEMM-W4ZPF16 M=%d N=%d K=%d overflowed shared memory; retrying with %s",
+                M, N, K, {k: config[k] for k in _TILE_KEYS} | {"num_stages": config["num_stages"]},
+            )
+            continue
+        _RESOLVED.setdefault(key, dict(config))
+        return y
 
 
 def gemm_w4_zpf16(
