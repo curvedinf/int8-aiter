@@ -115,6 +115,20 @@ def select_2d_config(
                 num_stages_2d, num_warps = 1, 4
             else:
                 num_stages_2d, num_warps = 1, 2
+        # AITER_UA_2D_STAGES (1..4): the prefill-side config runs one stage, so a
+        # program waits on every K and every V tile it loads (a sliding-window
+        # verify batch: 64 one-page tiles a sequence, about 280 us for 32 x 4
+        # tokens). With more stages the next tiles are in flight during a tile's
+        # arithmetic. Stages move loads, not the accumulation: the outputs are
+        # the same. The decode config has its own levers below.
+        _st2 = os.environ.get("AITER_UA_2D_STAGES")
+        if _st2 is not None:
+            try:
+                _st2 = int(_st2)
+                assert 1 <= _st2 <= 4
+                num_stages_2d = _st2
+            except (ValueError, AssertionError):
+                print("[aiter] ignoring invalid AITER_UA_2D_STAGES", flush=True)
 
     # pure decode config
     else:
