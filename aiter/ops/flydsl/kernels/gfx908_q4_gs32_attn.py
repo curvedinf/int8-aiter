@@ -570,7 +570,8 @@ def _attn(nseg, mode, qpk, q, q_stride0, q_stride1, num_qheads, kc, ks, ko, vc, 
                     dim = fx.Int32(2) * ((dg0 + fx.Int32(c)) * fx.Int32(16) + lrow) + s_wave
                     (obase + fx.Int64(dim)).store(acc[c][i])
             scf.YieldOp([])
-        scal = scf.IfOp(_raw((lh == wave) & ((lrow & fx.Int32(3)) == fx.Int32(0))))
+        row_q = qlocal * fx.Int32(block_q) + (fx.Int32(4) * wave + (lrow >> fx.Int32(2))) // fx.Int32(qpk)
+        scal = scf.IfOp(_raw((lh == wave) & ((lrow & fx.Int32(3)) == fx.Int32(0)) & (row_q < qlen)))  # not a padding row
         with ir.InsertionPoint(scal.then_block):
             row = fx.Int32(4) * wave + (lrow >> fx.Int32(2))
             tok_w = cur_start + qlocal * fx.Int32(block_q) + row // fx.Int32(qpk)
@@ -632,8 +633,11 @@ def q4_attn_segments(
     num_qheads, num_kv_heads = q.shape[1], v_codes.shape[2]
     qpk = num_qheads // num_kv_heads
     block_q = ROWS // qpk
-    if num_qheads != qpk * num_kv_heads or ROWS % qpk or q.shape[0] % block_q:
-        raise ValueError("need a power-of-two group size dividing 16 rows and the token count")
+    # query lengths may be ragged: a sequence's first block is cu[i] // block_q + i, its last
+    # query token's block qlocal * block_q < qlen, as the Triton kernel maps them, so no block
+    # straddles two sequences and the grid q.shape[0] // block_q + num_seqs covers them all
+    if num_qheads != qpk * num_kv_heads or ROWS % qpk or qpk & (qpk - 1):
+        raise ValueError("need a power-of-two query heads per K/V head dividing 16 rows")
     if segm_max.shape[1] != num_qheads or segm_output.shape[1] != num_qheads:
         raise ValueError("segment buffers must have one entry a query head")
     for t, want in ((q, torch.bfloat16), (k_codes, torch.uint8), (v_codes, torch.uint8),
