@@ -7,10 +7,12 @@ segment) with 256 threads.
 A program owns sixteen query rows (two tokens x eight query heads of one K/V head at GQA 8,
 four tokens at GQA 4) and one segment of the sequence's K/V.  Per tile:
 
-- all 256 threads dequantize the q4 tile once into a double buffer (one token and one 32-dim
-  group a thread, K and V split): ``bf16(fma(code, scale, offset * scale))`` with the bf16
-  rounded to nearest even (the backend's fp32 -> bf16); K by token for the Q.K^T B operand,
-  V^T by stream position for P.V;
+- all 256 threads dequantize the q4 tile (one token and one 32-dim group a thread, K and V
+  split): ``bf16(fma(code, scale, offset * scale))`` with the bf16 rounded to nearest even (the
+  backend's fp32 -> bf16); K by token for the Q.K^T B operand, in a double buffer staged while
+  the current tile's K is read; V^T by stream position for P.V, in a single buffer staged once
+  P.V has read the previous tile; the raw tile is fetched three tiles ahead by unconditional
+  loads that nothing waits for;
 - Q.K^T is the Triton kernel's one MFMA chain, dot(Q_s0, K_s0^T) then dot(Q_s1, K_s1^T)
   accumulating onto it (the second ``tt.dot`` takes the first as its accumulator), split at
   its middle over two wavefront pairs: a chain split at a step boundary is the same chain.
@@ -49,21 +51,23 @@ TILE = 32  # K/V tokens a tile
 HEAD = 128
 LOG2E = 1.4426950216293335
 
-# LDS, one flat BF16 array addressed by explicit offsets (bf16 units).
+# LDS, one flat BF16 array addressed by explicit offsets (bf16 units), 28.9 KB so that two
+# workgroups fit a CU: with one, every LDS, barrier, exp and load latency of the serial chain a
+# tile is was exposed on its SIMD.
 K_STRIDE = 68  # a K row: 64 values + 4 pad; every Q.K^T B-operand read lands on its own bank
 V_STRIDE = 36  # a V^T row (one stream position): 32 tokens + 4 pad; every P.V B-operand read too
 P_STRIDE = 36  # a P row: the P.V A operand
-K_HALF = TILE * K_STRIDE
-V_HALF = (HEAD // 2) * V_STRIDE
-BUF = 2 * K_HALF + 2 * V_HALF
-Q_S0 = 0
-Q_S1 = ROWS * 64
-KV0 = 2 * ROWS * 64
-S_OFF = KV0 + 2 * BUF  # fp32 [plane][token half][row][col], row stride 17: plane 0 holds the
-# first 64-k segment's accumulator, plane 1 the scores
+K_HALF = TILE * K_STRIDE  # one 64-k stream of a tile's K
+V_HALF = (HEAD // 2) * V_STRIDE  # one 64-dim stream of a tile's V^T
+KBUF = 2 * K_HALF
+K0 = 0  # K double-buffered: tile it in K0 + (it & 1) * KBUF
+V_OFF = 2 * KBUF  # the tile's V^T, one buffer: staged once P.V has read the previous tile
+Q_S0 = V_OFF  # Q is staged over the V^T buffer, read into registers, then overwritten
+Q_S1 = Q_S0 + ROWS * 64
+S_OFF = V_OFF + 2 * V_HALF  # fp32 [token half][row][col], row stride 17: the first segment's
+# accumulator, overwritten in place by the chained second segment
 S_PLANE = 2 * ROWS * 17
-S_FLOATS = 2 * S_PLANE
-P_OFF = S_OFF + 2 * S_FLOATS
+P_OFF = S_OFF + S_PLANE
 ALPHA_OFF = P_OFF + ROWS * P_STRIDE  # fp32[16]
 TOTAL = ALPHA_OFF + 2 * ROWS
 
@@ -250,9 +254,16 @@ def _attn(nseg, mode, qpk, q, q_stride0, q_stride1, num_qheads, kc, ks, ko, vc, 
             llvm.store(fx.Vector.from_elements([qv[2 * k + 1] for k in range(4)]),
                        (lds.w.ptr + Q_S1 + r * fx.Int32(64) + piece * fx.Int32(4)).llvm_ptr, alignment=8)
             scf.YieldOp([])
+        barrier()
+        # each lane's Q.K^T A operand: the eight k pairs of its row, both dim streams, kept in
+        # registers for the program's life (the staging area is the V^T buffer's)
+        qa = [[pair(lds.w.ptr, Q_S0 + seg * ROWS * 64 + lrow * fx.Int32(64) + fx.Int32(8 * g) + fx.Int32(2) * lh)
+               for g in range(8)] for seg in range(2)]
+        barrier()  # every wavefront has read Q before the first tile's V^T overwrites it
 
         # ---- one thread fetches and dequantizes one (token, 32-dim group) of K or of V
         is_v = tid >= fx.Int32(128)
+        is_k = tid < fx.Int32(128)
         tok = (tid & fx.Int32(127)) // fx.Int32(4)
         grp = tid & fx.Int32(3)
 
@@ -291,37 +302,42 @@ def _attn(nseg, mode, qpk, q, q_stride0, q_stride1, num_qheads, kc, ks, ko, vc, 
             end (loaded and dropped)."""
             return fetch_tile(_imin(_imax(tile_at(it), fx.Int32(0)), hi - fx.Int32(1)))
 
-        def stage(buf, words, sc, of, valid):
-            """Dequantize into buffer ``buf``: K by token (Q.K^T's B operand), V^T by
-            stream position (P.V's).  A token past the tile's valid ones stages zeros (the
-            Triton kernel's masked loads).  The branch is data routing: a thread writes K or V."""
-            if mode & 4:
-                return
+        def deq_input(words, sc, of, valid):
+            """A token past the tile's valid ones stages zeros (the Triton kernel's masked loads)."""
             keep = _isel(valid, fx.Int32(-1), fx.Int32(0))
             words = words & fx.Vector.from_elements([keep] * 4)
-            sc = _fsel(valid, sc, zero)
-            of = _fsel(valid, of, zero)
-            os_ = sc * of
-            split = scf.IfOp(_raw(is_v), has_else=True)
-            with ir.InsertionPoint(split.then_block):
-                for s in range(2):
-                    vbase = lds.w.ptr + buf + fx.Int32(2 * K_HALF + s * V_HALF)
+            return words, _fsel(valid, sc, zero) * _fsel(valid, of, zero)
+
+        def stage_k(kbuf, words, sc, of, valid):
+            """Dequantize K by token into buffer ``kbuf`` (Q.K^T's B operand); the K threads."""
+            words, os_ = deq_input(words, sc, of, valid)
+            part = scf.IfOp(_raw(is_k))
+            with ir.InsertionPoint(part.then_block):
+                for s_ in range(2):
+                    kbase = lds.w.ptr + kbuf + fx.Int32(s_ * K_HALF) + tok * fx.Int32(K_STRIDE) + fx.Int32(16) * grp
                     for w in range(4):
-                        a = dq4(words[w], sc, os_, s)  # stream s: dimension 2 p + s at position p
+                        llvm.store(dq4(words[w], sc, os_, s_).ir_value(), (kbase + fx.Int32(4) * w).llvm_ptr, alignment=8)
+                scf.YieldOp([])
+
+        def stage_v(words, sc, of, valid):
+            """Dequantize V^T by stream position into the single V buffer (P.V's); the V threads."""
+            words, os_ = deq_input(words, sc, of, valid)
+            part = scf.IfOp(_raw(is_v))
+            with ir.InsertionPoint(part.then_block):
+                for s_ in range(2):
+                    vbase = lds.w.ptr + fx.Int32(V_OFF + s_ * V_HALF)
+                    for w in range(4):
+                        a = dq4(words[w], sc, os_, s_)  # stream s: dimension 2 p + s at position p
                         p0 = fx.Int32(16) * grp + fx.Int32(4) * w
                         for b in range(4):
                             (vbase + (p0 + fx.Int32(b)) * fx.Int32(V_STRIDE) + tok).store(a[b])
                 scf.YieldOp([])
-            with ir.InsertionPoint(split.else_block):
-                for s in range(2):
-                    kbase = lds.w.ptr + buf + fx.Int32(s * K_HALF) + tok * fx.Int32(K_STRIDE) + fx.Int32(16) * grp
-                    for w in range(4):
-                        llvm.store(dq4(words[w], sc, os_, s), (kbase + fx.Int32(4) * w).llvm_ptr, alignment=8)
-                scf.YieldOp([])
 
         # ---- prologue: the first tile staged, the next two in registers
         first = fetch_at(fx.Int32(0))
-        stage(fx.Int32(KV0), first[0], first[1], first[2], tile_at(fx.Int32(0)) * fx.Int32(TILE) + tok < max_prefix)
+        first_ok = tile_at(fx.Int32(0)) * fx.Int32(TILE) + tok < max_prefix
+        stage_k(fx.Int32(K0), first[0], first[1], first[2], first_ok)
+        stage_v(first[0], first[1], first[2], first_ok)
         reg = [fetch_at(fx.Int32(1)), fetch_at(fx.Int32(2))]  # the second and third tiles of the sequence
         barrier()
 
@@ -337,7 +353,7 @@ def _attn(nseg, mode, qpk, q, q_stride0, q_stride1, num_qheads, kc, ks, ko, vc, 
         with ir.InsertionPoint(loop.body):
             it = fx.Int32(loop.induction_variable)
             j = tile_at(it)
-            buf = fx.Int32(KV0) + (it & fx.Int32(1)) * fx.Int32(BUF)
+            kbuf = fx.Int32(K0) + (it & fx.Int32(1)) * fx.Int32(KBUF)
             args = loop.inner_iter_args
             acc = [fx.Vector(args[0]), fx.Vector(args[1])]
             m1 = fx.Float32(args[2])
@@ -353,16 +369,15 @@ def _attn(nseg, mode, qpk, q, q_stride0, q_stride1, num_qheads, kc, ks, ko, vc, 
             # ---- Q.K^T, first 64-k segment: every wavefront, its token half, stream 0
             accq = zero4
             for g in range(8):
-                a = pair(lds.w.ptr, fx.Int32(Q_S0) + lrow * fx.Int32(64) + fx.Int32(8 * g) + fx.Int32(2) * lh)
-                b = pair(lds.w.ptr, buf + (n_grp * fx.Int32(16) + lrow) * fx.Int32(K_STRIDE) + fx.Int32(8 * g) + fx.Int32(2) * lh)
-                accq = mfma(a, b, accq)
+                b = pair(lds.w.ptr, kbuf + (n_grp * fx.Int32(16) + lrow) * fx.Int32(K_STRIDE) + fx.Int32(8 * g) + fx.Int32(2) * lh)
+                accq = mfma(qa[0][g], b, accq)
             for i in range(4):
                 (s32 + (n_grp * fx.Int32(ROWS) + fx.Int32(4) * lh + fx.Int32(i)) * fx.Int32(17) + lrow).store(accq[i])
-            # the next tile lands in the other buffer while this one is still read
+            # the next tile's K lands in the other buffer while this one is still read
             stag = scf.IfOp(_raw(it + fx.Int32(1) < n_iter))
             with ir.InsertionPoint(stag.then_block):
-                stage(fx.Int32(KV0) + ((it + fx.Int32(1)) & fx.Int32(1)) * fx.Int32(BUF),
-                      rset[0][0], rset[0][1], rset[0][2], tile_at(it + fx.Int32(1)) * fx.Int32(TILE) + tok < max_prefix)
+                stage_k(fx.Int32(K0) + ((it + fx.Int32(1)) & fx.Int32(1)) * fx.Int32(KBUF),
+                        rset[0][0], rset[0][1], rset[0][2], tile_at(it + fx.Int32(1)) * fx.Int32(TILE) + tok < max_prefix)
                 scf.YieldOp([])
             barrier()
             # ---- second segment: wavefronts 2, 3 continue the chain from the first's accumulator
@@ -371,11 +386,10 @@ def _attn(nseg, mode, qpk, q, q_stride0, q_stride1, num_qheads, kc, ks, ko, vc, 
                 accq = fx.Vector.from_elements(
                     [ld_f32(s32, (n_grp * fx.Int32(ROWS) + fx.Int32(4) * lh + fx.Int32(i)) * fx.Int32(17) + lrow) for i in range(4)])
                 for g in range(8):
-                    a = pair(lds.w.ptr, fx.Int32(Q_S1) + lrow * fx.Int32(64) + fx.Int32(8 * g) + fx.Int32(2) * lh)
-                    b = pair(lds.w.ptr, buf + fx.Int32(K_HALF) + (n_grp * fx.Int32(16) + lrow) * fx.Int32(K_STRIDE) + fx.Int32(8 * g) + fx.Int32(2) * lh)
-                    accq = mfma(a, b, accq)
-                for i in range(4):
-                    (s32 + S_PLANE + (n_grp * fx.Int32(ROWS) + fx.Int32(4) * lh + fx.Int32(i)) * fx.Int32(17) + lrow).store(accq[i])
+                    b = pair(lds.w.ptr, kbuf + fx.Int32(K_HALF) + (n_grp * fx.Int32(16) + lrow) * fx.Int32(K_STRIDE) + fx.Int32(8 * g) + fx.Int32(2) * lh)
+                    accq = mfma(qa[1][g], b, accq)
+                for i in range(4):  # over the first segment's values, which every reader is done with
+                    (s32 + (n_grp * fx.Int32(ROWS) + fx.Int32(4) * lh + fx.Int32(i)) * fx.Int32(17) + lrow).store(accq[i])
                 scf.YieldOp([])
             barrier()
 
@@ -395,7 +409,7 @@ def _attn(nseg, mode, qpk, q, q_stride0, q_stride1, num_qheads, kc, ks, ko, vc, 
                 raw = []  # the unscaled scores: first token half's four columns, then the second's
                 for half in range(2):
                     for jj in range(4):
-                        raw.append(ld_f32(s32, S_PLANE + (fx.Int32(half) * fx.Int32(ROWS) + r) * fx.Int32(17) + fx.Int32(4) * c_col + fx.Int32(jj)))
+                        raw.append(ld_f32(s32, (fx.Int32(half) * fx.Int32(ROWS) + r) * fx.Int32(17) + fx.Int32(4) * c_col + fx.Int32(jj)))
                 rounded = [scale * v for v in raw]  # S = scale * (dot + dot): one rounding
                 # the causal mask on the tiles that reach the block's first query position
                 msk = scf.IfOp(_raw(unsafe), results_=[T.f32] * 8, has_else=True)
@@ -455,8 +469,14 @@ def _attn(nseg, mode, qpk, q, q_stride0, q_stride1, num_qheads, kc, ks, ko, vc, 
                 a = pair(lds.w.ptr, fx.Int32(P_OFF) + lrow * fx.Int32(P_STRIDE) + k0)
                 for c_ in range(2):
                     col = (dg0 + fx.Int32(c_)) * fx.Int32(16) + lrow
-                    b = pair(lds.w.ptr, buf + fx.Int32(2 * K_HALF) + s_wave * fx.Int32(V_HALF) + col * fx.Int32(V_STRIDE) + k0)
+                    b = pair(lds.w.ptr, fx.Int32(V_OFF) + s_wave * fx.Int32(V_HALF) + col * fx.Int32(V_STRIDE) + k0)
                     acc[c_] = mfma(a, b, acc[c_])
+            barrier()
+            # the next tile's V^T over the one this P.V has read
+            stv = scf.IfOp(_raw(it + fx.Int32(1) < n_iter))
+            with ir.InsertionPoint(stv.then_block):
+                stage_v(rset[0][0], rset[0][1], rset[0][2], tile_at(it + fx.Int32(1)) * fx.Int32(TILE) + tok < max_prefix)
+                scf.YieldOp([])
             barrier()
             scf.YieldOp([_raw(acc[0]), _raw(acc[1]), m1.ir_value(), l1.ir_value()]  # m, then l
                         + [_raw(rset[1][0]), rset[1][1].ir_value(), rset[1][2].ir_value()]
@@ -536,7 +556,7 @@ def q4_attn_segments(
     """The decode/verify path: 16 rows a program (two tokens at GQA 8, four at GQA 4), 32-token tiles,
     one segment a program.  Writes the three segment buffers that ``reduce_segments`` combines.
 
-    ``mode`` bit 4 (compile time) skips the K/V dequantization: an ablation, not a mode to serve with."""
+    ``mode`` bits are compile-time diagnostics, not modes to serve with."""
     nseg = segm_max.shape[2]
     num_qheads, num_kv_heads = q.shape[1], v_codes.shape[2]
     qpk = num_qheads // num_kv_heads
