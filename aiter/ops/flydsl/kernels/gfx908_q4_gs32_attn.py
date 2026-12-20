@@ -92,6 +92,10 @@ def _isel(c, a, b):
     return fx.Int32(arith.select(_raw(c), _raw(a), _raw(b)))
 
 
+def _sel64(c, a, b):
+    return fx.Int64(arith.select(_raw(c), _raw(a), _raw(b)))
+
+
 def _imax(a, b):
     return fx.Int32(arith.maxsi(_raw(a), _raw(b)))
 
@@ -125,11 +129,14 @@ def _exp(x):
 
 
 def _bf16(x):
-    """fp32 -> bf16 rounded to nearest even, as ``.to(tl.bfloat16)`` lowers on this backend (LLVM
-    adds 0x7fff + the dropped half's low bit as integers and keeps the high half: the final
-    ``v_and 0xffff0000`` in the listing is that keep, not a truncation).  The operands and P
-    all take this rounding; truncating them moved segment maxima by up to 1e-2."""
-    return fx.BFloat16(x)
+    """fp32 -> bf16 rounded to nearest even, as ``.to(tl.bfloat16)`` lowers on this backend:
+    bits + 0x7fff + the dropped half's low bit, keep the high half.  LLVM wraps that in a NaN
+    test (a NaN keeps its payload with the quiet bit set); K, V and P are never NaN here, so
+    the test is skipped.  The operands and P all take this rounding; truncating them moved
+    segment maxima by up to 1e-2."""
+    b = x.bitcast(fx.Int32)
+    r = b + ((b >> fx.Int32(16)) & fx.Int32(1)) + fx.Int32(0x7FFF)
+    return fx.BFloat16(arith.bitcast(T.bf16, arith.trunci(T.i16, (r >> fx.Int32(16)).ir_value())))
 
 
 def _cdiv(a, b):
@@ -288,30 +295,34 @@ def _attn(nseg, mode, qpk, q, q_stride0, q_stride1, num_qheads, kc, ks, ko, vc, 
             is issued an iteration ahead of them and carried in a register."""
             return fx.Int32((bt + fx.Int64(seq_idx) * bt_stride + fx.Int64(blk_index(j))).load())
 
+        # The three byte addresses of a (token, group) in a block: ``base`` is the thread's part
+        # (head, group, token), the strides are uniform (block, and a tile's 32 slots within a
+        # block); the fp16 strides come as elements and are doubled here, once.
+        def addr_parts(c_blk, c_slot, c_head, s_blk, s_slot, s_head, o_blk, o_slot, o_head):
+            two = fx.Int64(2)  # the fp16 strides are elements: bytes are twice that
+            return (fx.Int64(head) * c_head + fx.Int64(grp) * fx.Int64(16) + fx.Int64(tok) * c_slot, c_blk, 32 * c_slot,
+                    two * (fx.Int64(head) * s_head + fx.Int64(grp) + fx.Int64(tok) * s_slot), two * s_blk, 64 * s_slot,
+                    two * (fx.Int64(head) * o_head + fx.Int64(grp) + fx.Int64(tok) * o_slot), two * o_blk, 64 * o_slot)
+
+        kp = addr_parts(kc_blk, kc_slot, kc_head, ks_blk, ks_slot, ks_head, ko_blk, ko_slot, ko_head)
+        vp = addr_parts(vc_blk, vc_slot, vc_head, vs_blk, vs_slot, vs_head, vo_blk, vo_slot, vo_head)
+        parts = tuple(_sel64(is_v, a, b) for a, b in zip(vp, kp))
+        base_c, blk_c, step_c, base_s, blk_s, step_s, base_o, blk_o, step_o = parts
+        base_c = base_c + _sel64(is_v, fx.Int64(fx.ptrtoint(vc)), fx.Int64(fx.ptrtoint(kc)))
+        base_s = base_s + _sel64(is_v, fx.Int64(fx.ptrtoint(vs)), fx.Int64(fx.ptrtoint(ks)))
+        base_o = base_o + _sel64(is_v, fx.Int64(fx.ptrtoint(vo)), fx.Int64(fx.ptrtoint(ko)))
+
         def fetch_tile(j, blk):
             """The raw codes, scale and offset of this thread's (token, group) in tile ``j``.
             Three unconditional loads from a valid slot (the callers clamp ``j`` into the
             segment): a conditional merge of loaded words makes the compiler wait for them on
             the spot, which cost ~1500 cycles a tile; nothing here waits, the consumer is
             iterations away, and the staging zeroes the tokens past the tile's valid ones."""
-            blk_i = blk_index(j)
-            slot = j * fx.Int32(TILE) - blk_i * fx.Int32(128) + tok
-            side = scf.IfOp(_raw(is_v), results_=[T.i64, T.i64, T.i64], has_else=True)
-            for v_side in (True, False):
-                with ir.InsertionPoint(side.then_block if v_side else side.else_block):
-                    cb = fx.Int64(blk) * (vc_blk if v_side else kc_blk) + fx.Int64(slot) * (vc_slot if v_side else kc_slot) \
-                        + fx.Int64(head) * (vc_head if v_side else kc_head) + fx.Int64(grp) * fx.Int64(16)
-                    sb = fx.Int64(blk) * (vs_blk if v_side else ks_blk) + fx.Int64(slot) * (vs_slot if v_side else ks_slot) \
-                        + fx.Int64(head) * (vs_head if v_side else ks_head) + fx.Int64(grp)
-                    ob = fx.Int64(blk) * (vo_blk if v_side else ko_blk) + fx.Int64(slot) * (vo_slot if v_side else ko_slot) \
-                        + fx.Int64(head) * (vo_head if v_side else ko_head) + fx.Int64(grp)
-                    scf.YieldOp([_raw(fx.Int64(fx.ptrtoint(vc if v_side else kc)) + cb),
-                                 _raw(fx.Int64(fx.ptrtoint(vs if v_side else ks)) + fx.Int64(2) * sb),
-                                 _raw(fx.Int64(fx.ptrtoint(vo if v_side else ko)) + fx.Int64(2) * ob)])  # fp16 strides are elements
-            cptr = fx.inttoptr(u8p, fx.Int64(side.results[0]))
-            codes = fx.Vector(llvm.load(i32x4, cptr.llvm_ptr, alignment=16))
-            sc = fx.Float32(fx.Float16(llvm.load(T.f16, fx.inttoptr(f16p, fx.Int64(side.results[1])).llvm_ptr, alignment=2)))
-            of = fx.Float32(fx.Float16(llvm.load(T.f16, fx.inttoptr(f16p, fx.Int64(side.results[2])).llvm_ptr, alignment=2)))
+            tib = fx.Int64(j & fx.Int32(3))  # the tile's index within its block: its first slot is 32 * tib
+            b64 = fx.Int64(blk)
+            codes = fx.Vector(llvm.load(i32x4, fx.inttoptr(u8p, base_c + b64 * blk_c + tib * step_c).llvm_ptr, alignment=16))
+            sc = fx.Float32(fx.Float16(llvm.load(T.f16, fx.inttoptr(f16p, base_s + b64 * blk_s + tib * step_s).llvm_ptr, alignment=2)))
+            of = fx.Float32(fx.Float16(llvm.load(T.f16, fx.inttoptr(f16p, base_o + b64 * blk_o + tib * step_o).llvm_ptr, alignment=2)))
             return [codes, sc, of]
 
         def deq_input(words, sc, of, valid):
@@ -349,19 +360,21 @@ def _attn(nseg, mode, qpk, q, q_stride0, q_stride1, num_qheads, kc, ks, ko, vc, 
         # over both dim streams, 16 chained MFMAs (the Triton kernel's dot(Q_s0, K_s0^T) then
         # dot(Q_s1, K_s1^T) onto it), the B operands all loaded first so the chain issues back to
         # back.  The scores stay in the accumulator for ``store_scores``.
-        def qk(t):
+        def qk_half(t, seg, acc_in):
+            """One 8-step MFMA segment of tile ``t``'s Q.K^T on wavefronts 0 and 1 (token half
+            ``wave``), continuing from ``acc_in``; the B operands are loaded first so the chain
+            issues back to back."""
             kbuf_t = fx.Int32(K0) + (t & fx.Int32(1)) * fx.Int32(KBUF)
             part = scf.IfOp(_raw(wave < fx.Int32(2)), results_=[T.vec(4, T.f32)], has_else=True)
             with ir.InsertionPoint(part.then_block):
-                accq = zero4
-                for seg in range(2):
-                    bs = [pair(lds.w.ptr, kbuf_t + fx.Int32(seg * K_HALF) + (wave * fx.Int32(16) + lrow) * fx.Int32(K_STRIDE)
-                               + fx.Int32(8 * g) + fx.Int32(2) * lh) for g in range(8)]
-                    for g in range(8):
-                        accq = mfma(qa[seg][g], bs[g], accq)
+                bs = [pair(lds.w.ptr, kbuf_t + fx.Int32(seg * K_HALF) + (wave * fx.Int32(16) + lrow) * fx.Int32(K_STRIDE)
+                           + fx.Int32(8 * g) + fx.Int32(2) * lh) for g in range(8)]
+                accq = acc_in
+                for g in range(8):
+                    accq = mfma(qa[seg][g], bs[g], accq)
                 scf.YieldOp([_raw(accq)])
             with ir.InsertionPoint(part.else_block):
-                scf.YieldOp([_raw(zero4)])
+                scf.YieldOp([_raw(acc_in)])
             return fx.Vector(part.results[0])
 
         def store_scores(accq):
@@ -383,7 +396,7 @@ def _attn(nseg, mode, qpk, q, q_stride0, q_stride1, num_qheads, kc, ks, ko, vc, 
         stage_k(fx.Int32(K0 + KBUF), f1[0], f1[1], f1[2], tc[1] * fx.Int32(TILE) + tok < max_prefix)
         f2 = fetch_tile(tc[2], blks[2])
         barrier()
-        store_scores(qk(fx.Int32(0)))
+        store_scores(qk_half(fx.Int32(0), 1, qk_half(fx.Int32(0), 0, zero4)))
         barrier()
 
         # carried: two accumulators, the running maximum and exp-sum of this lane's row (an
@@ -414,23 +427,27 @@ def _attn(nseg, mode, qpk, q, q_stride0, q_stride1, num_qheads, kc, ks, ko, vc, 
             nf = fetch_tile(tile_clamped(it + fx.Int32(3)), blk_cur)
             blk_next = load_blk(tile_clamped(it + fx.Int32(4)))
 
-            # the next tile's scores, in the accumulator until this tile's softmax and P.V are
-            # through with the plane: the MFMA pipe works under the softmax's latency chain
-            accq = qk(it + fx.Int32(1))
-
-            # ---- softmax_step on the wavefront's own four rows.  In Triton's layout a lane
-            # holds eight columns of a row: {4c .. 4c + 3} of the first token half and
+            # ---- the next tile's scores and this tile's softmax, interleaved: the first Q.K^T
+            # segment (a dependent 8-MFMA chain) runs under the softmax's score loads, mask and
+            # row maximum (two lane exchanges), the second under nothing but the first's own
+            # chain; the accumulator is kept until this tile's softmax and P.V are through with
+            # the plane.  Q.K^T is the Triton kernel's one MFMA chain, dot(Q_s0, K_s0^T) then
+            # dot(Q_s1, K_s1^T) accumulating onto it (the second ``tt.dot`` takes the first as
+            # its accumulator).
+            #
+            # softmax_step, first half, on the wavefront's own four rows.  In Triton's layout a
+            # lane holds eight columns of a row: {4c .. 4c + 3} of the first token half and
             # {16 + 4c .. 19 + 4c} of the second (c = 0 .. 3).  Owner lane (lh == wave),
             # i = lrow >> 2, c = lrow & 3 holds them for row 4 * wave + i.
-            soft = scf.IfOp(_raw(lh == wave), results_=[T.f32, T.f32], has_else=True)
-            with ir.InsertionPoint(soft.then_block):
+            unsafe = it >= n_safe  # the causal mask on every tile past the unmasked range
+            soft1 = scf.IfOp(_raw(lh == wave), results_=[T.f32] * 8 + [T.f32] * 8 + [T.f32, T.f32], has_else=True)
+            with ir.InsertionPoint(soft1.then_block):
                 i_row = lrow >> fx.Int32(2)
                 c_col = lrow & fx.Int32(3)
                 r = fx.Int32(4) * wave + i_row
                 r_q = qlocal * fx.Int32(block_q) + r // fx.Int32(qpk)  # the row's query token
                 qabs = context_len + r_q
                 row_ok = r_q < qlen
-                unsafe = it >= n_safe  # the causal mask on every tile past the unmasked range
                 raw = []  # the unscaled scores: first token half's four columns, then the second's
                 for half in range(2):
                     for jj in range(4):
@@ -452,13 +469,28 @@ def _attn(nseg, mode, qpk, q, q_stride0, q_stride1, num_qheads, kc, ks, ko, vc, 
                     rmax = _fmax(rmax, s_val[jj])
                 for o in (1, 2):  # the row's four column lanes
                     rmax = _fmax(rmax, _wave_read(rmax, lane ^ fx.Int32(o)))
-                m_tile = rmax
-                mn = _fmax(m1, m_tile)  # the running maximum: P's and alpha's reference
-                safe_m = _fsel(mn > neg_inf, mn, zero)
+                mn = _fmax(m1, rmax)  # the running maximum: P's and alpha's reference
+                scf.YieldOp([v.ir_value() for v in s_val] + [v.ir_value() for v in raw] + [mn.ir_value(), rmax.ir_value()])
+            with ir.InsertionPoint(soft1.else_block):
+                scf.YieldOp([neg_inf.ir_value()] * 16 + [m1.ir_value(), m1.ir_value()])
+            s_val = [fx.Float32(soft1.results[k]) for k in range(8)]
+            raw = [fx.Float32(soft1.results[8 + k]) for k in range(8)]
+            mn = fx.Float32(soft1.results[16])
+
+            accq = qk_half(it + fx.Int32(1), 0, zero4)
+            safe_m = _fsel(mn > neg_inf, mn, zero)
+            alpha = _exp(m1 - safe_m)  # issued with the P exponentials, not after them
+
+            # ---- softmax_step, second half: P, the row sum and L.  P's argument: the Triton
+            # compiler contracts S - m into fma(scale, raw, -m) where no mask intervenes, and
+            # subtracts m from the rounded S where one does.
+            soft2 = scf.IfOp(_raw(lh == wave), results_=[T.f32, T.f32], has_else=True)
+            with ir.InsertionPoint(soft2.then_block):
+                i_row = lrow >> fx.Int32(2)
+                c_col = lrow & fx.Int32(3)
+                r = fx.Int32(4) * wave + i_row
                 p = []
                 for jj in range(8):
-                    # P's argument: the Triton compiler contracts S - m into fma(scale, raw, -m)
-                    # where no mask intervenes, and subtracts m from the rounded S where one does
                     arg = scf.IfOp(_raw(unsafe), results_=[T.f32], has_else=True)
                     with ir.InsertionPoint(arg.then_block):
                         scf.YieldOp([(s_val[jj] - safe_m).ir_value()])
@@ -470,14 +502,17 @@ def _attn(nseg, mode, qpk, q, q_stride0, q_stride1, num_qheads, kc, ks, ko, vc, 
                 # l_j = (W_c + W_c^2) + (W_c^1 + W_c^3): exchange with lane ^ 2, then with lane ^ 1
                 t = w_part + _wave_read(w_part, lane ^ fx.Int32(2))
                 l_j = t + _wave_read(t, lane ^ fx.Int32(1))
-                alpha = _exp(m1 - safe_m)
                 l_new = _fma(l1, alpha, l_j)
                 for jj in range(8):
                     (lds.w.ptr + P_OFF + r * fx.Int32(P_STRIDE) + fx.Int32(16) * (jj // 4) + fx.Int32(4) * c_col + fx.Int32(jj % 4)).store(_bf16(p[jj]))
                 (a32 + r).store(alpha)
                 scf.YieldOp([l_new.ir_value(), mn.ir_value()])
-            with ir.InsertionPoint(soft.else_block):
+            with ir.InsertionPoint(soft2.else_block):
                 scf.YieldOp([l1.ir_value(), m1.ir_value()])
+
+            # the second Q.K^T segment continues the chain under the softmax's tail
+            accq = qk_half(it + fx.Int32(1), 1, accq)
+            soft = soft2
             l1 = fx.Float32(soft.results[0])
             m1 = fx.Float32(soft.results[1])
             barrier()
