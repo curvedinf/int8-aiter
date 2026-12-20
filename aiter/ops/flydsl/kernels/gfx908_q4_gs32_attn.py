@@ -88,6 +88,10 @@ def _imax(a, b):
     return fx.Int32(arith.maxsi(_raw(a), _raw(b)))
 
 
+def _imin(a, b):
+    return fx.Int32(arith.minsi(_raw(a), _raw(b)))
+
+
 def _fma(a, b, c):
     # raw dialect ops: the fx.math wrappers insert at a stale point inside nested conditionals
     return fx.Float32(math_d.fma(_raw(a), _raw(b), _raw(c)))
@@ -178,7 +182,6 @@ def _attn(nseg, mode, qpk, q, q_stride0, q_stride1, num_qheads, kc, ks, ko, vc, 
     zero = fx.Float32(0.0)
     one = fx.Float32(1.0)
     zero4 = fx.Vector.from_elements([zero] * 4)
-    zero_words = fx.Vector.from_elements([fx.Int32(0)] * 4)
     n_grp = wave & fx.Int32(1)  # this wavefront's token half in Q.K^T
     s_wave = wave >> fx.Int32(1)  # its dim stream in P.V
     dg0 = (wave & fx.Int32(1)) * fx.Int32(2)  # its first 16-dim column group in P.V
@@ -253,39 +256,51 @@ def _attn(nseg, mode, qpk, q, q_stride0, q_stride1, num_qheads, kc, ks, ko, vc, 
         tok = (tid & fx.Int32(127)) // fx.Int32(4)
         grp = tid & fx.Int32(3)
 
+        u8p = fx.PointerType.get(T.i8, 1, 16)
+        f16p = fx.PointerType.get(T.f16, 1, 2)
+
         def fetch_tile(j):
-            """Codes, scale and offset of this thread's (token, group) in tile j; zeros past
-            the tile's valid tokens (the Triton kernel's masked loads)."""
-            blk_i0 = j * fx.Int32(TILE) // fx.Int32(128)
-            blk_i = _isel(blk_i0 > last_block, last_block, blk_i0)
+            """The raw codes, scale and offset of this thread's (token, group) in tile ``j``.
+            Three unconditional loads from a valid slot (the callers clamp ``j`` into the
+            segment): a conditional merge of loaded words makes the compiler wait for them on
+            the spot, which cost ~1500 cycles a tile; nothing here waits, the consumer is three
+            iterations away, and ``stage`` zeroes the tokens past the tile's valid ones."""
+            blk_i = _imin(j * fx.Int32(TILE) // fx.Int32(128), last_block)
             blk = fx.Int32((bt + fx.Int64(seq_idx) * bt_stride + fx.Int64(blk_i)).load())
             slot = j * fx.Int32(TILE) - blk_i * fx.Int32(128) + tok
-            got = scf.IfOp(_raw(j * fx.Int32(TILE) + tok < max_prefix), results_=[i32x4, T.f32, T.f32], has_else=True)
-            with ir.InsertionPoint(got.then_block):
-                side = scf.IfOp(_raw(is_v), results_=[i32x4, T.f32, T.f32], has_else=True)
-                for v_side in (True, False):
-                    with ir.InsertionPoint(side.then_block if v_side else side.else_block):
-                        cb = fx.Int64(blk) * (vc_blk if v_side else kc_blk) + fx.Int64(slot) * (vc_slot if v_side else kc_slot) \
-                            + fx.Int64(head) * (vc_head if v_side else kc_head) + fx.Int64(grp) * fx.Int64(16)
-                        sb = fx.Int64(blk) * (vs_blk if v_side else ks_blk) + fx.Int64(slot) * (vs_slot if v_side else ks_slot) \
-                            + fx.Int64(head) * (vs_head if v_side else ks_head) + fx.Int64(grp)
-                        ob = fx.Int64(blk) * (vo_blk if v_side else ko_blk) + fx.Int64(slot) * (vo_slot if v_side else ko_slot) \
-                            + fx.Int64(head) * (vo_head if v_side else ko_head) + fx.Int64(grp)
-                        cp, sp, op = (vc, vs, vo) if v_side else (kc, ks, ko)
-                        codes = fx.Vector(llvm.load(i32x4, (cp + cb).llvm_ptr, alignment=16))  # 16 bytes as four words
-                        sc = fx.Float32(fx.Float16(llvm.load(T.f16, (sp + sb).llvm_ptr, alignment=2)))
-                        of = fx.Float32(fx.Float16(llvm.load(T.f16, (op + ob).llvm_ptr, alignment=2)))
-                        scf.YieldOp([_raw(codes), sc.ir_value(), of.ir_value()])
-                scf.YieldOp([_raw(side.results[0]), _raw(side.results[1]), _raw(side.results[2])])
-            with ir.InsertionPoint(got.else_block):
-                scf.YieldOp([_raw(zero_words), zero.ir_value(), zero.ir_value()])
-            return [fx.Vector(got.results[0]), fx.Float32(got.results[1]), fx.Float32(got.results[2])]
+            side = scf.IfOp(_raw(is_v), results_=[T.i64, T.i64, T.i64], has_else=True)
+            for v_side in (True, False):
+                with ir.InsertionPoint(side.then_block if v_side else side.else_block):
+                    cb = fx.Int64(blk) * (vc_blk if v_side else kc_blk) + fx.Int64(slot) * (vc_slot if v_side else kc_slot) \
+                        + fx.Int64(head) * (vc_head if v_side else kc_head) + fx.Int64(grp) * fx.Int64(16)
+                    sb = fx.Int64(blk) * (vs_blk if v_side else ks_blk) + fx.Int64(slot) * (vs_slot if v_side else ks_slot) \
+                        + fx.Int64(head) * (vs_head if v_side else ks_head) + fx.Int64(grp)
+                    ob = fx.Int64(blk) * (vo_blk if v_side else ko_blk) + fx.Int64(slot) * (vo_slot if v_side else ko_slot) \
+                        + fx.Int64(head) * (vo_head if v_side else ko_head) + fx.Int64(grp)
+                    scf.YieldOp([_raw(fx.Int64(fx.ptrtoint(vc if v_side else kc)) + cb),
+                                 _raw(fx.Int64(fx.ptrtoint(vs if v_side else ks)) + fx.Int64(2) * sb),
+                                 _raw(fx.Int64(fx.ptrtoint(vo if v_side else ko)) + fx.Int64(2) * ob)])  # fp16 strides are elements
+            cptr = fx.inttoptr(u8p, fx.Int64(side.results[0]))
+            codes = fx.Vector(llvm.load(i32x4, cptr.llvm_ptr, alignment=16))
+            sc = fx.Float32(fx.Float16(llvm.load(T.f16, fx.inttoptr(f16p, fx.Int64(side.results[1])).llvm_ptr, alignment=2)))
+            of = fx.Float32(fx.Float16(llvm.load(T.f16, fx.inttoptr(f16p, fx.Int64(side.results[2])).llvm_ptr, alignment=2)))
+            return [codes, sc, of]
 
-        def stage(buf, words, sc, of):
+        def fetch_at(it):
+            """The tile of iteration ``it``, or the segment's last tile once ``it`` is past the
+            end (loaded and dropped)."""
+            return fetch_tile(_imin(_imax(tile_at(it), fx.Int32(0)), hi - fx.Int32(1)))
+
+        def stage(buf, words, sc, of, valid):
             """Dequantize into buffer ``buf``: K by token (Q.K^T's B operand), V^T by
-            stream position (P.V's).  The branch is data routing: a thread writes K or V."""
+            stream position (P.V's).  A token past the tile's valid ones stages zeros (the
+            Triton kernel's masked loads).  The branch is data routing: a thread writes K or V."""
             if mode & 4:
                 return
+            keep = _isel(valid, fx.Int32(-1), fx.Int32(0))
+            words = words & fx.Vector.from_elements([keep] * 4)
+            sc = _fsel(valid, sc, zero)
+            of = _fsel(valid, of, zero)
             os_ = sc * of
             split = scf.IfOp(_raw(is_v), has_else=True)
             with ir.InsertionPoint(split.then_block):
@@ -305,17 +320,9 @@ def _attn(nseg, mode, qpk, q, q_stride0, q_stride1, num_qheads, kc, ks, ko, vc, 
                 scf.YieldOp([])
 
         # ---- prologue: the first tile staged, the next two in registers
-        first = fetch_tile(tile_at(fx.Int32(0)))
-        stage(fx.Int32(KV0), first[0], first[1], first[2])
-        reg = [list(first), list(first)]  # the second and third tiles of the sequence
-        for k in (1, 2):
-            nx = scf.IfOp(_raw(fx.Int32(k) < n_iter), results_=[i32x4, T.f32, T.f32], has_else=True)
-            with ir.InsertionPoint(nx.then_block):
-                f = fetch_tile(tile_at(fx.Int32(k)))
-                scf.YieldOp([_raw(v) for v in f])
-            with ir.InsertionPoint(nx.else_block):
-                scf.YieldOp([_raw(zero_words), zero.ir_value(), zero.ir_value()])
-            reg[k - 1] = [fx.Vector(nx.results[0]), fx.Float32(nx.results[1]), fx.Float32(nx.results[2])]
+        first = fetch_at(fx.Int32(0))
+        stage(fx.Int32(KV0), first[0], first[1], first[2], tile_at(fx.Int32(0)) * fx.Int32(TILE) + tok < max_prefix)
+        reg = [fetch_at(fx.Int32(1)), fetch_at(fx.Int32(2))]  # the second and third tiles of the sequence
         barrier()
 
         # carried: two accumulators, the running maximum and exp-sum of this lane's row (an
@@ -341,13 +348,7 @@ def _attn(nseg, mode, qpk, q, q_stride0, q_stride1, num_qheads, kc, ks, ko, vc, 
                 rset.append((fx.Vector(args[b]), fx.Float32(args[b + 1]), fx.Float32(args[b + 2])))
 
             # the tile three ahead goes into the register set that is free
-            fut = it + fx.Int32(3)
-            nf = scf.IfOp(_raw(fut < n_iter), results_=[i32x4, T.f32, T.f32], has_else=True)
-            with ir.InsertionPoint(nf.then_block):
-                f = fetch_tile(tile_at(fut))
-                scf.YieldOp([_raw(v) for v in f])
-            with ir.InsertionPoint(nf.else_block):
-                scf.YieldOp([_raw(zero_words), zero.ir_value(), zero.ir_value()])
+            nf = fetch_at(it + fx.Int32(3))
 
             # ---- Q.K^T, first 64-k segment: every wavefront, its token half, stream 0
             accq = zero4
@@ -361,7 +362,7 @@ def _attn(nseg, mode, qpk, q, q_stride0, q_stride1, num_qheads, kc, ks, ko, vc, 
             stag = scf.IfOp(_raw(it + fx.Int32(1) < n_iter))
             with ir.InsertionPoint(stag.then_block):
                 stage(fx.Int32(KV0) + ((it + fx.Int32(1)) & fx.Int32(1)) * fx.Int32(BUF),
-                      rset[0][0], rset[0][1], rset[0][2])
+                      rset[0][0], rset[0][1], rset[0][2], tile_at(it + fx.Int32(1)) * fx.Int32(TILE) + tok < max_prefix)
                 scf.YieldOp([])
             barrier()
             # ---- second segment: wavefronts 2, 3 continue the chain from the first's accumulator
@@ -459,7 +460,7 @@ def _attn(nseg, mode, qpk, q, q_stride0, q_stride1, num_qheads, kc, ks, ko, vc, 
             barrier()
             scf.YieldOp([_raw(acc[0]), _raw(acc[1]), m1.ir_value(), l1.ir_value()]  # m, then l
                         + [_raw(rset[1][0]), rset[1][1].ir_value(), rset[1][2].ir_value()]
-                        + [_raw(nf.results[0]), _raw(nf.results[1]), _raw(nf.results[2])])
+                        + [_raw(nf[0]), nf[1].ir_value(), nf[2].ir_value()])
         acc = [fx.Vector(loop.results[0]), fx.Vector(loop.results[1])]
         m1 = fx.Float32(loop.results[2])
         l1 = fx.Float32(loop.results[3])
