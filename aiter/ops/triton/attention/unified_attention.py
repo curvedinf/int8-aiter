@@ -115,6 +115,22 @@ def select_2d_config(
                 num_stages_2d, num_warps = 1, 4
             else:
                 num_stages_2d, num_warps = 1, 2
+        # AITER_UA_2D_BLOCKM=128: the query rows a program takes in EVERY prefill-shaped
+        # batch, whatever its size. Without it a batch of fewer than 256 query rows (a
+        # prompt's last partial chunk, a prefix-cache tail) runs 16-row programs and a
+        # larger batch 128-row programs, and the Q.K^T dot takes another accumulation
+        # shape: the same query rows come out 0.7 BF16 units apart. Warps move with the
+        # rows, as in the large config; stages do not touch the accumulation.
+        _bm = os.environ.get("AITER_UA_2D_BLOCKM")
+        try:
+            _bm = int(_bm) if _bm else 0
+        except ValueError:
+            _bm = 0
+            print("[aiter] ignoring invalid AITER_UA_2D_BLOCKM", flush=True)
+        if _bm:
+            BLOCK_M = _bm
+            if BLOCK_M >= 64:
+                num_warps = 4
         # AITER_UA_2D_STAGES (1..4): the prefill-side config runs one stage, so a
         # program waits on every K and every V tile it loads (a sliding-window
         # verify batch: 64 one-page tiles a sequence, about 280 us for 32 x 4

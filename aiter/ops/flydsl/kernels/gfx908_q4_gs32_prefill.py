@@ -152,6 +152,7 @@ def _attn(
     qpk,
     rg,
     kdb,
+    align,
     q,
     q_stride0,
     q_stride1,
@@ -284,25 +285,38 @@ def _attn(
     qlocal = target - (cur_start // fx.Int32(block_q) + seq_idx)
     seq_len = fx.Int32((sl + seq_idx).load())
     context_len = seq_len - qlen
-    run = qlocal * fx.Int32(block_q) < qlen
+    # ``align``: the query blocks start at the multiple of eight before the chunk
+    # (an absolute grid over the token positions), so a row's block -- and its
+    # segments -- are the same under any chunking; the rows before the chunk are
+    # padding. ``0``: the blocks start at the chunk's first row (a decode step).
+    adj = (context_len - (context_len // fx.Int32(8)) * fx.Int32(8)) * fx.Int32(align)
+    q0 = qlocal * fx.Int32(block_q) - adj  # the block's first query from the chunk's first
+    run = q0 < qlen
     body = scf.IfOp(_raw(run))
     with ir.InsertionPoint(body.then_block):
-        span = (
-            context_len + qlocal * fx.Int32(block_q) + fx.Int32(block_q)
-        )  # last query + 1
+        span = context_len + q0 + fx.Int32(block_q)  # last query + 1
         max_prefix = _isel(span < seq_len, span, seq_len)
         num_tiles = _cdiv(max_prefix, fx.Int32(TILE))
         lo = fx.Int32(0)
         hi = num_tiles
         if nseg > 0:
-            tiles_per_seg = _cdiv(seq_len, fx.Int32(nseg * TILE))
+            # The segments partition the range up to this query block's own end (its
+            # last query + 1), never up to the sequence length -- the chunk's end. A
+            # segment is a summation order: by the sequence length the same query rows
+            # came out 1.14 BF16 units apart between a chunk that ends at them and one
+            # that ends later, and a prompt prefilled in 512-token chunks continued
+            # differently from the same prompt in 2048-token chunks. Chunk boundaries
+            # are 128-aligned, so a query block's rows are the same under any chunking.
+            # At a decode step (eight query tokens a sequence) the block's end is the
+            # sequence length: the decode route's segments are what they were.
+            tiles_per_seg = _cdiv(max_prefix, fx.Int32(nseg * TILE))
             lo = segm * tiles_per_seg
             hi = _isel(
                 tiles_per_seg * (segm + fx.Int32(1)) < num_tiles,
                 tiles_per_seg * (segm + fx.Int32(1)),
                 num_tiles,
             )
-        first_pos = context_len + qlocal * fx.Int32(block_q)
+        first_pos = context_len + q0
         # the block's last tile, when partial, is masked for validity as well
         full_hi = hi - fx.Int32(1)
         full_hi = _isel(
@@ -352,17 +366,23 @@ def _attn(
                 (bt + fx.Int64(seq_idx) * bt_stride + fx.Int64(blk_index(j))).load()
             )
 
+        def in_chunk(pos):
+            """A query row of this chunk (not the padding before it, not past its end)."""
+            return (pos > fx.Int32(-1)) & (pos < qlen)
+
         # ---- Q as MFMA A operands: lane l holds row (base + lrow)'s dims 8 * s + 2 * lh .. +1
         qw = 16 * rg  # rows a wavefront
         qa = []
         for g in range(rg):
             r16 = fx.Int32(qw) * wave + fx.Int32(16) * g + lrow
-            qpos = qlocal * fx.Int32(block_q) + r16 // fx.Int32(qpk)
+            qpos = q0 + r16 // fx.Int32(qpk)
             hidx = head * fx.Int32(qpk) + r16 - (r16 // fx.Int32(qpk)) * fx.Int32(qpk)
             qbase = (
                 q + fx.Int64(cur_start + qpos) * q_stride0 + fx.Int64(hidx) * q_stride1
             )
-            ql = scf.IfOp(_raw(qpos < qlen), results_=[bf2] * 16, has_else=True)
+            ql = scf.IfOp(
+                _raw(in_chunk(qpos)), results_=[bf2] * 16, has_else=True
+            )
             with ir.InsertionPoint(ql.then_block):
                 scf.YieldOp(
                     [
@@ -396,19 +416,14 @@ def _attn(
         log2e = fx.Float32(LOG2E)
         qabs = [
             [
-                context_len
-                + qlocal * fx.Int32(block_q)
-                + (krow[g] + fx.Int32(i)) // fx.Int32(qpk)
+                context_len + q0 + (krow[g] + fx.Int32(i)) // fx.Int32(qpk)
                 for i in range(4)
             ]
             for g in range(rg)
         ]
+
         rok = [
-            [
-                qlocal * fx.Int32(block_q) + (krow[g] + fx.Int32(i)) // fx.Int32(qpk)
-                < qlen
-                for i in range(4)
-            ]
+            [in_chunk(q0 + (krow[g] + fx.Int32(i)) // fx.Int32(qpk)) for i in range(4)]
             for g in range(rg)
         ]
 
@@ -763,9 +778,9 @@ def _attn(
         for g in range(rg):
             for i in range(4):
                 r = krow[g] + fx.Int32(i)
-                r_q = qlocal * fx.Int32(block_q) + r // fx.Int32(qpk)
+                r_q = q0 + r // fx.Int32(qpk)
                 h_r = head * fx.Int32(qpk) + r - (r // fx.Int32(qpk)) * fx.Int32(qpk)
-                st = scf.IfOp(_raw(r_q < qlen))
+                st = scf.IfOp(_raw(in_chunk(r_q)))
                 with ir.InsertionPoint(st.then_block):
                     tok_o = cur_start + r_q
                     if nseg == 0:
@@ -845,7 +860,7 @@ KERNEL_ARGS = [
 
 
 @cache
-def _kernel(nseg, qpk, rg, kdb, mode=0):
+def _kernel(nseg, qpk, rg, kdb, mode=0, align=0):
     @flyc.kernel(known_block_size=[THREADS, 1, 1])
     def attn(
         q: fx.Pointer,
@@ -895,6 +910,7 @@ def _kernel(nseg, qpk, rg, kdb, mode=0):
             qpk,
             rg,
             kdb,
+            align,
             q,
             q_stride0,
             q_stride1,
@@ -1052,6 +1068,7 @@ def q4_attn_prefill(
     mode=0,
     rg=1,
     kdb=0,
+    align=0,
 ):
     """Prefill-shaped batches (many query tokens a sequence) over the q4_gs32_zpf16 cache.
 
@@ -1062,7 +1079,11 @@ def q4_attn_prefill(
     ``reduce_segments`` combines them.  ``rg`` row groups of sixteen a wavefront,
     ``kdb`` a double K buffer.
 
-    ``mode`` bits are compile-time diagnostics, not modes to serve with."""
+    ``mode`` bits are compile-time diagnostics, not modes to serve with.
+    ``align=1``: the K/V segments are cut at the query blocks of an absolute
+    grid over the token positions (a prefill chunk: the same rows read the same
+    whatever chunk they fall in); ``0``: at the blocks from the chunk's first
+    row (a decode step, whose eight rows end at the sequence length)."""
     nseg = 0 if segm_max is None else segm_max.shape[2]
     num_qheads, num_kv_heads = q.shape[1], v_codes.shape[2]
     qpk = num_qheads // num_kv_heads
@@ -1155,7 +1176,7 @@ def q4_attn_prefill(
         stream=fx.Stream(torch.cuda.current_stream(q.device)),
     )
     _run_compiled(
-        _kernel(nseg, qpk, rg, kdb, mode),
+        _kernel(nseg, qpk, rg, kdb, mode, align),
         *[
             args[n]
             for n in KERNEL_ARGS + ["grid_x", "num_kv_heads", "grid_z", "stream"]
