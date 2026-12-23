@@ -458,18 +458,21 @@ def kernel_unified_attention_2d(
         # m_j : (BLOCK_M,)
         m_j = tl.maximum(M, tl.max(S, axis=1))
 
-        # For sliding window there's a chance the max is -inf due to masking of
-        # the entire row. In this case we need to set m_j 0 to avoid NaN
-        m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
+        # A row whose tiles so far were all masked (a program can start before a
+        # query's sliding window) keeps M = -inf and adds nothing in this tile.
+        # Taking 0 as its maximum instead would shift exp2's arguments on its
+        # first valid tile, making the rounding depend on which program (chunk
+        # alignment) held the row.  P and alpha are zero while m_j is -inf.
+        row_valid = m_j > float("-inf")
 
         # P : (BLOCK_M, TILE_SIZE)
-        P = tl.math.exp2(S - m_j[:, None])
+        P = tl.where(row_valid[:, None], tl.math.exp2(S - m_j[:, None]), 0.0)
 
         # l_j : (BLOCK_M,)
         l_j = tl.sum(P, axis=1)
 
         # alpha : (BLOCK_M, )
-        alpha = tl.math.exp2(M - m_j)
+        alpha = tl.where(row_valid, tl.math.exp2(M - m_j), 0.0)
 
         # acc : (BLOCK_M, HEAD_SIZE_PADDED)
         acc = acc * alpha[:, None]
@@ -942,18 +945,21 @@ def kernel_unified_attention_3d(
         # m_j : (BLOCK_M,)
         m_j = tl.maximum(M, tl.max(S, axis=1))
 
-        # For sliding window there's a chance the max is -inf due to masking of
-        # the entire row. In this case we need to set m_j 0 to avoid NaN
-        m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
+        # A row whose tiles so far were all masked (a program can start before a
+        # query's sliding window) keeps M = -inf and adds nothing in this tile.
+        # Taking 0 as its maximum instead would shift exp2's arguments on its
+        # first valid tile, making the rounding depend on which program (chunk
+        # alignment) held the row.  P and alpha are zero while m_j is -inf.
+        row_valid = m_j > float("-inf")
 
         # P : (BLOCK_M, TILE_SIZE,)
-        P = tl.math.exp2(S - m_j[:, None])
+        P = tl.where(row_valid[:, None], tl.math.exp2(S - m_j[:, None]), 0.0)
 
         # l_j : (BLOCK_M,)
         l_j = tl.sum(P, axis=1)
 
         # alpha : (BLOCK_M, )
-        alpha = tl.math.exp2(M - m_j)
+        alpha = tl.where(row_valid, tl.math.exp2(M - m_j), 0.0)
 
         # acc : (BLOCK_M, HEAD_SIZE_PADDED)
         acc = acc * alpha[:, None]
