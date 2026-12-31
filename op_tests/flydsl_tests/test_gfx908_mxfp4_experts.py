@@ -209,9 +209,10 @@ class Gfx908Mxfp4ExpertsTest(unittest.TestCase):
         np.testing.assert_array_equal(got[~active], ref[~active])
         diff = np.abs(got[active] - ref[active])
         tol = 0.5 + 2e-3 * np.abs(ref[active])
+        maxrel = (diff / np.maximum(np.abs(ref[active]), 1e-6)).max()
         self.assertTrue(
             np.all(diff <= tol),
-            f"maxabs={diff.max()} maxrel={(diff / np.maximum(np.abs(ref[active]), 1e-6)).max()}",
+            f"maxabs={diff.max()} maxrel={maxrel}",
         )
 
     def test_kind0_and_kind5_normal_and_outliers(self):
