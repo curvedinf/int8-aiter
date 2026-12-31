@@ -392,7 +392,10 @@ def _attn(
 
 @cache
 def _kernel(mode=0):
-    @flyc.kernel(known_block_size=[THREADS, 1, 1])
+    @flyc.kernel(
+        name="aiter_qsa_union_attn_gfx908",
+        known_block_size=[THREADS, 1, 1],
+    )
     def attn(
         q: fx.Pointer,
         q_row_stride: fx.Int64,

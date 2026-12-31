@@ -253,7 +253,10 @@ def _score(
 
 @cache
 def _kernel():
-    @flyc.kernel(known_block_size=[THREADS, 1, 1])
+    @flyc.kernel(
+        name="aiter_qsa_indexer_score_gfx908",
+        known_block_size=[THREADS, 1, 1],
+    )
     def score(
         q: fx.Pointer,
         k_cache: fx.Pointer,

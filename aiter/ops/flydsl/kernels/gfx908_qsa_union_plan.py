@@ -88,7 +88,10 @@ def _kernel(width: int):
     entries = Q_GROUP * width
     insert_rounds = -(-entries // THREADS)  # ceil
 
-    @flyc.kernel(known_block_size=[THREADS, 1, 1])
+    @flyc.kernel(
+        name="aiter_qsa_union_plan_gfx908",
+        known_block_size=[THREADS, 1, 1],
+    )
     def plan(
         indices: fx.Pointer,
         pages: fx.Pointer,
