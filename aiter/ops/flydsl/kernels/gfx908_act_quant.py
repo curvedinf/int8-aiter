@@ -100,7 +100,10 @@ def _body(with_sums, x, q, s, sums, k):
 
 @cache
 def _kernel(with_sums: bool = True):
-    @flyc.kernel(known_block_size=[THREADS, 1, 1])
+    @flyc.kernel(
+        name="aiter_act_quant_g128_gfx908",
+        known_block_size=[THREADS, 1, 1],
+    )
     def quant(x: fx.Pointer, q: fx.Pointer, s: fx.Pointer, sums: fx.Pointer, k: fx.Int32):
         _body(with_sums, x, q, s, sums, k)
 
