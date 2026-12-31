@@ -34,20 +34,12 @@ def _fabs(x):
 
 def _q8_group(weight, row, blocks, group, lane):
     block = lane >> 4
-    offset = (
-        (row * blocks + group * fx.Int32(4) + block) * fx.Int32(34)
-    )
-    scale_bits = llvm.load(
-        T.f16, (weight + fx.Int64(offset)).llvm_ptr, alignment=2
-    )
+    offset = (row * blocks + group * fx.Int32(4) + block) * fx.Int32(34)
+    scale_bits = llvm.load(T.f16, (weight + fx.Int64(offset)).llvm_ptr, alignment=2)
     scale = fx.Float32(fx.Float16(scale_bits))
     pair = (lane & fx.Int32(15)) * fx.Int32(2)
-    code0 = llvm.load(
-        T.i8, (weight + fx.Int64(offset + fx.Int32(2) + pair)).llvm_ptr
-    )
-    code1 = llvm.load(
-        T.i8, (weight + fx.Int64(offset + fx.Int32(3) + pair)).llvm_ptr
-    )
+    code0 = llvm.load(T.i8, (weight + fx.Int64(offset + fx.Int32(2) + pair)).llvm_ptr)
+    code1 = llvm.load(T.i8, (weight + fx.Int64(offset + fx.Int32(3) + pair)).llvm_ptr)
     a0 = _fabs(fx.Float32(fx.Int8(code0))) * scale
     a1 = _fabs(fx.Float32(fx.Int8(code1))) * scale
     return _fmax(a0, a1)
@@ -74,9 +66,7 @@ def _scales_kernel():
             peak = _q8_group(weight, row, blocks, group, lane)
             for distance in (1, 2, 4, 8, 16, 32):
                 peak = _fmax(peak, _shuffle_xor(peak, lane, distance))
-            scale = _fmax(
-                peak / fx.Float32(127.0), fx.Float32(1.0e-30)
-            )
+            scale = _fmax(peak / fx.Float32(127.0), fx.Float32(1.0e-30))
             writer = scf.IfOp((lane == fx.Int32(0)).ir_value())
             with ir.InsertionPoint(writer.then_block):
                 index = row * groups + group
